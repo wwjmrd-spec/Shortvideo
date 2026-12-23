@@ -47,6 +47,7 @@ ENV/
 cookies.txt
 youtube_token.json
 *.log
+bin/
 
 # IDE and OS
 .DS_Store

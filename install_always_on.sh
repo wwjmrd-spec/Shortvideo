@@ -13,12 +13,27 @@ echo "🎬 Setting up ShortsCut AI Always-On Service..."
 echo "📁 App Directory: $APP_DIR"
 echo "🐍 Python: $PYTHON_BIN"
 
-# 1. Install cloudflared if missing
-if ! command -v cloudflared &>/dev/null; then
-  echo "📦 Installing cloudflared via Homebrew..."
-  brew install cloudflared
+# 1. Install cloudflared binary locally if missing (supports Intel amd64 & Apple Silicon arm64)
+LOCAL_BIN="$APP_DIR/bin"
+mkdir -p "$LOCAL_BIN"
+if command -v cloudflared &>/dev/null; then
+  CLOUDFLARED_BIN="$(which cloudflared)"
+elif [ -x "$LOCAL_BIN/cloudflared" ]; then
+  CLOUDFLARED_BIN="$LOCAL_BIN/cloudflared"
+else
+  ARCH="$(uname -m)"
+  if [ "$ARCH" = "arm64" ]; then
+    CF_TGZ="cloudflared-darwin-arm64.tgz"
+  else
+    CF_TGZ="cloudflared-darwin-amd64.tgz"
+  fi
+  echo "📦 Downloading official cloudflared ($CF_TGZ)..."
+  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/$CF_TGZ" -o "$LOCAL_BIN/$CF_TGZ"
+  tar -xzf "$LOCAL_BIN/$CF_TGZ" -C "$LOCAL_BIN"
+  rm -f "$LOCAL_BIN/$CF_TGZ"
+  chmod +x "$LOCAL_BIN/cloudflared"
+  CLOUDFLARED_BIN="$LOCAL_BIN/cloudflared"
 fi
-CLOUDFLARED_BIN="$(which cloudflared)"
 echo "🌐 cloudflared: $CLOUDFLARED_BIN"
 
 # 2. Create macOS LaunchAgent for ShortsCut AI Flask server (auto-starts & auto-restarts)
@@ -102,6 +117,7 @@ launchctl unload "$TUNNEL_PLIST" 2>/dev/null || true
 
 # Stop any stray manual server on port 5555
 lsof -ti :5555 | xargs kill -9 2>/dev/null || true
+rm -f "$APP_DIR/tunnel.log"
 sleep 1
 
 launchctl load -w "$SERVER_PLIST"
