@@ -392,7 +392,7 @@ def generate_short_clip(input_path, output_path, start, duration,
         "-t", str(duration),
         "-vf", vf,
         "-c:v", "libx264",
-        "-preset", "medium",
+        "-preset", "fast",
         "-crf", "18",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
@@ -401,7 +401,7 @@ def generate_short_clip(input_path, output_path, start, duration,
         output_path
     ]
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if result.returncode != 0:
         raise Exception(f"FFmpeg error: {result.stderr[:300]}")
     return output_path
@@ -435,7 +435,7 @@ def extract_thumbnail(input_path, thumb_path, start, crop_position=50,
         "-q:v", "1",
         thumb_path
     ]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     return thumb_path
 
 
