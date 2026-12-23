@@ -5,6 +5,7 @@ and generates 9:16 vertical clips (10-15s) ready for YouTube Shorts.
 """
 
 import os
+import sys
 import json
 import uuid
 import subprocess
@@ -70,6 +71,19 @@ def get_base_ytdlp_cmd(client_mode="default"):
     has_cookies = cookies_file.exists() and cookies_file.stat().st_size > 20
     if has_cookies:
         cmd += ["--cookies", str(cookies_file)]
+    elif client_mode == "browser_cookies" and sys.platform == "darwin":
+        # Automatically pull cookies from local Mac browser when running locally
+        browser = os.environ.get("YOUTUBE_BROWSER", "").strip().lower()
+        if not browser:
+            if Path("/Applications/Google Chrome.app").exists():
+                browser = "chrome"
+            elif Path("/Applications/Firefox.app").exists():
+                browser = "firefox"
+            elif Path("/Applications/Brave Browser.app").exists():
+                browser = "brave"
+        if browser:
+            cmd += ["--cookies-from-browser", browser]
+            has_cookies = True
 
     if client_mode == "cloud_embed":
         # Fallback 1 for datacenter IPs: skip webpage and use embedded/VR/TV clients
@@ -101,7 +115,16 @@ def get_base_ytdlp_cmd(client_mode="default"):
 def _is_youtube_block_error(err_text):
     low = (err_text or "").lower()
     return ("429" in low or "403" in low or "too many requests" in low
-            or "sign in to confirm" in low or "not a bot" in low)
+            or "sign in to confirm" in low or "not a bot" in low
+            or "confirm your age" in low)
+
+
+def _get_ytdlp_modes():
+    modes = ["default"]
+    if sys.platform == "darwin":
+        modes.append("browser_cookies")
+    modes.extend(["cloud_embed", "mobile"])
+    return modes
 
 
 def get_video_info(url):
@@ -115,7 +138,7 @@ def get_video_info(url):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=get_clean_env())
 
     result = None
-    for mode in ("default", "cloud_embed", "mobile"):
+    for mode in _get_ytdlp_modes():
         result = _fetch(mode=mode)
         if result.returncode == 0:
             break
@@ -144,7 +167,7 @@ def download_video(url, job_id):
 
     def _download(mode="default"):
         fmt = "bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best[height<=1080]/best"
-        if mode != "default":
+        if mode not in ("default", "browser_cookies"):
             fmt = "bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best"
         cmd = get_base_ytdlp_cmd(client_mode=mode) + [
             "-f", fmt,
@@ -156,7 +179,7 @@ def download_video(url, job_id):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=get_clean_env())
 
     result = None
-    for mode in ("default", "cloud_embed", "mobile"):
+    for mode in _get_ytdlp_modes():
         result = _download(mode=mode)
         if result.returncode == 0:
             break
@@ -1631,6 +1654,45 @@ def preview_video(job_id):
     return send_file(filepath, mimetype='video/mp4')
 
 
+YT_TOKEN_FILE = BASE_DIR / "youtube_token.json"
+
+
+def save_yt_credentials(creds):
+    """Persist YouTube OAuth credentials (including refresh token) to disk."""
+    try:
+        YT_TOKEN_FILE.write_text(creds.to_json())
+    except Exception as e:
+        print(f"Warning: could not save youtube_token.json: {e}")
+
+
+def get_valid_yt_credentials():
+    """Load and auto-refresh persisted YouTube OAuth credentials."""
+    creds = app.config.get("YT_CREDENTIALS")
+    if creds is None and YT_TOKEN_FILE.exists():
+        try:
+            from google.oauth2.credentials import Credentials
+            creds = Credentials.from_authorized_user_file(
+                str(YT_TOKEN_FILE),
+                scopes=["https://www.googleapis.com/auth/youtube.upload"]
+            )
+            app.config["YT_CREDENTIALS"] = creds
+        except Exception as e:
+            print(f"Warning: could not load youtube_token.json: {e}")
+            return None
+
+    if creds and creds.expired and creds.refresh_token:
+        try:
+            from google.auth.transport.requests import Request
+            creds.refresh(Request())
+            app.config["YT_CREDENTIALS"] = creds
+            save_yt_credentials(creds)
+        except Exception as e:
+            print(f"Warning: could not refresh YouTube token: {e}")
+            return None
+
+    return creds if (creds and creds.valid) else None
+
+
 @app.route("/api/youtube/auth", methods=["POST"])
 @app.route(f"{URL_PREFIX}/api/youtube/auth", methods=["POST"])
 def youtube_auth():
@@ -1692,9 +1754,12 @@ def youtube_auth():
                 creds = flow.run_local_server(
                     port=OAUTH_PORT,
                     open_browser=True,
+                    access_type="offline",
+                    prompt="consent",
                     success_message="✅ Authorization complete! You can close this tab and go back to ShortsCut AI."
                 )
                 app.config["YT_CREDENTIALS"] = creds
+                save_yt_credentials(creds)
             except Exception as e:
                 app.config["YT_AUTH_ERROR"] = str(e)
 
@@ -1717,11 +1782,11 @@ def youtube_auth():
 @app.route(f"{URL_PREFIX}/api/youtube/status")
 def youtube_status():
     """Check if YouTube is authenticated."""
-    creds = app.config.get("YT_CREDENTIALS")
     error = app.config.get("YT_AUTH_ERROR")
     if error:
         return jsonify({"authenticated": False, "error": error})
-    if creds and creds.valid:
+    creds = get_valid_yt_credentials()
+    if creds:
         return jsonify({"authenticated": True})
     return jsonify({"authenticated": False})
 
@@ -1730,8 +1795,8 @@ def youtube_status():
 @app.route(f"{URL_PREFIX}/api/youtube/upload", methods=["POST"])
 def youtube_upload():
     """Upload a generated short to YouTube."""
-    creds = app.config.get("YT_CREDENTIALS")
-    if not creds or not creds.valid:
+    creds = get_valid_yt_credentials()
+    if not creds:
         return jsonify({"error": "Not authenticated with YouTube"}), 401
 
     data = request.json
