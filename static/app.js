@@ -450,18 +450,27 @@ generateBtn.addEventListener('click', async () => {
       })
     });
 
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Generation failed');
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(`Server returned HTTP ${res.status} while starting generation. Please retry.`);
     }
 
     const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Generation failed');
+    }
+
+    let clips = data.clips;
+    if (data.status === 'generating' || !clips) {
+      clips = await pollGenerationStatus(currentJobId);
+    }
+
     setProgress(genProgressFill, genProgressLabel, genProgressPct, 'Complete!', 100);
 
-    renderResults(data.clips);
+    renderResults(clips);
     step4.classList.add('active');
     step4.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    toast(`${data.clips.length} shorts generated! 🎉`, 'success');
+    toast(`${clips.length} shorts generated! 🎉`, 'success');
 
   } catch (err) {
     toast(err.message, 'error');
@@ -470,6 +479,40 @@ generateBtn.addEventListener('click', async () => {
     generateBtn.disabled = false;
   }
 });
+
+async function pollGenerationStatus(jobId) {
+  let consecutiveNetErrors = 0;
+
+  while (true) {
+    await new Promise(r => setTimeout(r, 2500));
+
+    try {
+      const res = await fetch(`${API}/status/${jobId}`);
+      if (!res.ok) {
+        if (res.status >= 500) throw new TypeError(`Temporary gateway error (${res.status})`);
+        throw new Error('Failed to check generation status');
+      }
+
+      consecutiveNetErrors = 0;
+      const job = await res.json();
+      const label = job.gen_step || 'Generating 9:16 shorts...';
+      setProgress(genProgressFill, genProgressLabel, genProgressPct, label, job.progress || 0);
+
+      if (job.status === 'complete' && Array.isArray(job.generated)) {
+        return job.generated;
+      }
+      if (job.status === 'error') {
+        throw new Error(job.error || 'Generation failed');
+      }
+    } catch (err) {
+      if (err instanceof TypeError && consecutiveNetErrors < 10) {
+        consecutiveNetErrors++;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 // ═══════════════════════════════════════
 // STEP 4: Results with Title, Hashtags, Thumbnail, YouTube Upload

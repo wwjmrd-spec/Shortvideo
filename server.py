@@ -1565,7 +1565,9 @@ def analyze_uploaded_video():
 @app.route("/api/generate", methods=["POST"])
 @app.route(f"{URL_PREFIX}/api/generate", methods=["POST"])
 def generate_shorts():
-    """Step 2: Generate clips with crop position, thumbnails, titles & hashtags."""
+    """Step 2: Generate clips asynchronously so tunnels/proxies never time out."""
+    import threading
+
     data = request.json
     job_id = data.get("job_id")
     segments = data.get("segments", [])
@@ -1578,68 +1580,77 @@ def generate_shorts():
     if not filepath or not os.path.exists(filepath):
         return jsonify({"error": "Source video not found"}), 404
 
+    if not segments:
+        return jsonify({"error": "No segments selected"}), 400
+
     video_title = job.get("title", "Video")
     job["status"] = "generating"
     job["progress"] = 0
+    job["gen_step"] = f"Starting generation of {len(segments)} clips..."
+    job.pop("error", None)
 
-    generated = []
-    total = len(segments)
+    def run_generation():
+        generated = []
+        total = len(segments)
+        try:
+            for i, seg in enumerate(segments):
+                job["gen_step"] = f"Rendering 1080p clip {i+1} of {total}..."
+                start = float(seg["start"])
+                duration = float(seg["duration"])
+                crop_pos = int(seg.get("crop_position", 50))
+                clip_name = f"{job_id}_short_{i+1}.mp4"
+                thumb_name = f"{job_id}_thumb_{i+1}.jpg"
+                output_path = str(DOWNLOADS_DIR / clip_name)
+                thumb_path = str(DOWNLOADS_DIR / thumb_name)
 
-    try:
-        for i, seg in enumerate(segments):
-            start = float(seg["start"])
-            duration = float(seg["duration"])
-            crop_pos = int(seg.get("crop_position", 50))
-            clip_name = f"{job_id}_short_{i+1}.mp4"
-            thumb_name = f"{job_id}_thumb_{i+1}.jpg"
-            output_path = str(DOWNLOADS_DIR / clip_name)
-            thumb_path = str(DOWNLOADS_DIR / thumb_name)
+                # Generate the clip
+                generate_short_clip(filepath, output_path, start, duration,
+                                    crop_position=crop_pos)
 
-            # Generate the clip
-            generate_short_clip(filepath, output_path, start, duration,
-                                crop_position=crop_pos)
+                # Extract thumbnail
+                extract_thumbnail(filepath, thumb_path, start,
+                                  crop_position=crop_pos)
 
-            # Extract thumbnail
-            extract_thumbnail(filepath, thumb_path, start,
-                              crop_position=crop_pos)
+                # Generate title, description and hashtags (AI-powered if keys available)
+                transcript_seg = ""
+                ai_cfg = job.get("ai_config")
+                timed = job.get("timed_transcript", [])
+                if timed:
+                    transcript_seg = get_transcript_for_segment(timed, start, duration)
 
-            # Generate title, description and hashtags (AI-powered if keys available)
-            transcript_seg = ""
-            ai_cfg = job.get("ai_config")
-            timed = job.get("timed_transcript", [])
-            if timed:
-                transcript_seg = get_transcript_for_segment(timed, start, duration)
+                title, description, hashtags = generate_title_and_hashtags(
+                    video_title, i + 1, start, duration,
+                    transcript_segment=transcript_seg,
+                    ai_config=ai_cfg)
 
-            title, description, hashtags = generate_title_and_hashtags(
-                video_title, i + 1, start, duration,
-                transcript_segment=transcript_seg,
-                ai_config=ai_cfg)
+                generated.append({
+                    "id": i + 1,
+                    "filename": clip_name,
+                    "start": seg["start"],
+                    "duration": seg["duration"],
+                    "crop_position": crop_pos,
+                    "download_url": f"{URL_PREFIX}/api/download/{clip_name}",
+                    "thumbnail_url": f"{URL_PREFIX}/api/download/{thumb_name}",
+                    "title": title,
+                    "description": description,
+                    "hashtags": hashtags
+                })
 
-            generated.append({
-                "id": i + 1,
-                "filename": clip_name,
-                "start": seg["start"],
-                "duration": seg["duration"],
-                "crop_position": crop_pos,
-                "download_url": f"{URL_PREFIX}/api/download/{clip_name}",
-                "thumbnail_url": f"{URL_PREFIX}/api/download/{thumb_name}",
-                "title": title,
-                "description": description,
-                "hashtags": hashtags
-            })
+                job["progress"] = int(((i + 1) / total) * 100)
 
-            job["progress"] = int(((i + 1) / total) * 100)
+            job["status"] = "complete"
+            job["progress"] = 100
+            job["gen_step"] = "Complete!"
+            job["generated"] = generated
 
-        job["status"] = "complete"
-        job["progress"] = 100
-        job["generated"] = generated
+        except Exception as e:
+            job["status"] = "error"
+            job["error"] = str(e)
 
-        return jsonify({"status": "complete", "clips": generated})
+    thread = threading.Thread(target=run_generation, daemon=True)
+    thread.start()
 
-    except Exception as e:
-        job["status"] = "error"
-        job["error"] = str(e)
-        return jsonify({"error": str(e)}), 500
+    return jsonify({"status": "generating", "job_id": job_id})
 
 
 @app.route("/api/preview/<job_id>")
