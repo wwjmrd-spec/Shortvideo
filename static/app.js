@@ -83,9 +83,28 @@ function toast(msg, type = 'info') {
 
 // ── Helpers ──
 function formatTime(sec) {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
+  const total = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = Math.floor(total % 60);
+  if (h > 0) {
+    return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+  }
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function parseTimeInput(str) {
+  const raw = String(str || '').trim();
+  if (!raw) return NaN;
+  if (raw.includes(':')) {
+    const parts = raw.split(':').map(p => parseFloat(p.trim()));
+    if (parts.some(p => isNaN(p) || p < 0)) return NaN;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return NaN;
+  }
+  const num = parseFloat(raw);
+  return isNaN(num) || num < 0 ? NaN : num;
 }
 
 function log(msg) {
@@ -358,8 +377,8 @@ function renderSegments() {
       <div class="seg-info" style="flex:1">
         <div class="seg-edit-row">
           <div class="seg-field">
-            <label>Start (sec)</label>
-            <input type="number" class="seg-input" data-field="start" value="${seg.start}" step="0.5" min="0">
+            <label>Start Time</label>
+            <input type="text" class="seg-input" data-field="start" value="${formatTime(seg.start)}" placeholder="1:30" title="Enter time as m:ss (e.g. 1:30) or h:mm:ss">
           </div>
           <div class="seg-field">
             <label>Duration (sec)</label>
@@ -382,9 +401,25 @@ function renderSegments() {
     // Live-edit handlers
     el.querySelectorAll('.seg-input').forEach(inp => {
       inp.addEventListener('change', () => {
-        seg[inp.dataset.field] = parseFloat(inp.value);
-        if (inp.dataset.field === 'start') seg.end = seg.start + seg.duration;
-        if (inp.dataset.field === 'duration') seg.end = seg.start + seg.duration;
+        if (inp.dataset.field === 'start') {
+          const parsed = parseTimeInput(inp.value);
+          if (isNaN(parsed)) {
+            toast('Enter time as m:ss (e.g. 1:30)', 'error');
+            inp.value = formatTime(seg.start);
+            return;
+          }
+          seg.start = Math.round(parsed * 10) / 10;
+          inp.value = formatTime(seg.start);
+          seg.end = seg.start + seg.duration;
+        } else {
+          const val = parseFloat(inp.value);
+          if (!isNaN(val) && val > 0) {
+            seg[inp.dataset.field] = val;
+          } else {
+            inp.value = seg[inp.dataset.field];
+          }
+          if (inp.dataset.field === 'duration') seg.end = seg.start + seg.duration;
+        }
         el.querySelector('.seg-meta').textContent =
           `⚡ Score: ${seg.score} · End: ${formatTime(seg.start + seg.duration)}`;
         // Update timeline
