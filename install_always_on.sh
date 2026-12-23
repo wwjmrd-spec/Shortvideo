@@ -73,6 +73,8 @@ if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
   TUNNEL_ARGS="    <string>$CLOUDFLARED_BIN</string>
     <string>tunnel</string>
     <string>--no-autoupdate</string>
+    <string>--protocol</string>
+    <string>http2</string>
     <string>run</string>
     <string>--token</string>
     <string>$CLOUDFLARE_TUNNEL_TOKEN</string>"
@@ -81,6 +83,8 @@ else
   TUNNEL_ARGS="    <string>$CLOUDFLARED_BIN</string>
     <string>tunnel</string>
     <string>--no-autoupdate</string>
+    <string>--protocol</string>
+    <string>http2</string>
     <string>--url</string>
     <string>http://localhost:5555</string>"
   echo "⚡ Configuring Cloudflare Quick Tunnel (set CLOUDFLARE_TUNNEL_TOKEN for a fixed custom URL)..."

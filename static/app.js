@@ -235,14 +235,21 @@ if (uploadShortsVideoBtn && shortsVideoFileInput) {
 async function pollJobStatus(jobId) {
   let lastStatus = '';
   let videoDur = 0;
+  let consecutiveNetErrors = 0;
 
   while (true) {
     await new Promise(r => setTimeout(r, 3000));
 
     try {
       const res = await fetch(`${API}/status/${jobId}`);
-      if (!res.ok) throw new Error('Failed to check status');
+      if (!res.ok) {
+        if (res.status >= 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new TypeError(`Temporary gateway error (${res.status})`);
+        }
+        throw new Error('Failed to check status');
+      }
 
+      consecutiveNetErrors = 0;
       const job = await res.json();
       const statusText = STATUS_LABELS[job.status] || job.status;
       setProgress(progressFill, progressLabel, progressPct, statusText, job.progress || 0);
@@ -275,6 +282,13 @@ async function pollJobStatus(jobId) {
       }
 
     } catch (err) {
+      if (err instanceof TypeError && consecutiveNetErrors < 10) {
+        consecutiveNetErrors++;
+        if (consecutiveNetErrors === 1) {
+          log('⚠️ Connection hiccup — reconnecting to server...');
+        }
+        continue;
+      }
       log(`❌ Error: ${err.message}`);
       toast(err.message, 'error');
       setProgress(progressFill, progressLabel, progressPct, 'Failed', 0);
