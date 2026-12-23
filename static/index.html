@@ -45,12 +45,17 @@
       <section class="step" id="step1">
         <div class="step-header">
           <div class="step-num">1</div>
-          <h2>Paste YouTube Video URL</h2>
+          <h2>Paste YouTube URL or Upload Video</h2>
         </div>
         <div class="card">
           <div class="url-row">
             <input type="text" class="url-input" id="urlInput" placeholder="https://www.youtube.com/watch?v=...">
             <button class="analyze-btn" id="analyzeBtn">🔍 Analyze Video</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap">
+            <span style="font-size:12px;color:var(--text-3)">Or upload directly (bypasses YouTube cloud blocks):</span>
+            <button type="button" class="settings-btn" id="uploadShortsVideoBtn" style="padding:6px 14px;font-size:12px;width:auto;height:auto">📁 Upload Video File</button>
+            <input type="file" id="shortsVideoFileInput" accept="video/*" style="display:none">
           </div>
           <div class="settings-row">
             <div class="setting">
@@ -352,7 +357,7 @@
 
   <div class="toast-box" id="toastBox"></div>
 
-  <script src="app.js?v=20261119"></script>
+  <script src="app.js?v=20261224"></script>
 
   <script>
   // ── API Server Config Logic ──

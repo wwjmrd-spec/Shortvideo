@@ -41,7 +41,7 @@ def get_clean_env():
     return {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
 
 
-def get_base_ytdlp_cmd(use_client_fallback=False):
+def get_base_ytdlp_cmd(client_mode="default"):
     """Build base yt-dlp arguments with anti-bot and 429 bypass protections."""
     cmd = [
         "yt-dlp",
@@ -51,22 +51,13 @@ def get_base_ytdlp_cmd(use_client_fallback=False):
         "--no-check-certificates",
         "--geo-bypass",
         "--no-update",
+        "--no-cache-dir",
+        "--force-ipv4",
     ]
 
-    # Add JS challenge solver if node is available
-    cmd += ["--js-runtimes", "node", "--remote-components", "ejs:github"]
-
-    if use_client_fallback:
-        # Fallback for datacenter IPs (Render/AWS/GCP): skip webpage and use mobile client
-        cmd += [
-            "--extractor-args", "youtube:player_skip=webpage,configs;player_client=android",
-            "--user-agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
-        ]
-    else:
-        # Standard web client: gets full 1080p, DASH streams, multi-language audio
-        cmd += [
-            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        ]
+    # Add JS challenge solver only when Node.js is installed
+    if shutil.which("node"):
+        cmd += ["--js-runtimes", "node", "--remote-components", "ejs:github"]
 
     # Support cookies from file or environment variable (essential for cloud/Render)
     cookies_file = BASE_DIR / "cookies.txt"
@@ -76,8 +67,29 @@ def get_base_ytdlp_cmd(use_client_fallback=False):
         except Exception:
             pass
 
-    if cookies_file.exists():
+    has_cookies = cookies_file.exists() and cookies_file.stat().st_size > 20
+    if has_cookies:
         cmd += ["--cookies", str(cookies_file)]
+
+    if client_mode == "cloud_embed":
+        # Fallback 1 for datacenter IPs: skip webpage and use embedded/VR/TV clients
+        clients = "web,mweb,tv" if has_cookies else "tv_simply,web_embedded,android_vr"
+        cmd += [
+            "--extractor-args", f"youtube:player_skip=webpage,configs;player_client={clients}",
+            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        ]
+    elif client_mode == "mobile":
+        # Fallback 2: mobile clients without webpage fetch
+        clients = "mweb,tv" if has_cookies else "android,ios"
+        cmd += [
+            "--extractor-args", f"youtube:player_skip=webpage,configs;player_client={clients}",
+            "--user-agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+        ]
+    else:
+        # Standard web client: gets full 1080p, DASH streams, multi-language audio
+        cmd += [
+            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        ]
 
     # Support custom proxy if set in environment (e.g. residential proxy on Render)
     if os.environ.get("YOUTUBE_PROXY"):
@@ -86,34 +98,40 @@ def get_base_ytdlp_cmd(use_client_fallback=False):
     return cmd
 
 
+def _is_youtube_block_error(err_text):
+    low = (err_text or "").lower()
+    return ("429" in low or "403" in low or "too many requests" in low
+            or "sign in to confirm" in low or "not a bot" in low)
+
+
 def get_video_info(url):
     """Get video metadata using yt-dlp without downloading."""
-    def _fetch(fallback=False):
-        cmd = get_base_ytdlp_cmd(use_client_fallback=fallback) + [
+    def _fetch(mode="default"):
+        cmd = get_base_ytdlp_cmd(client_mode=mode) + [
             "--dump-json", "--no-download",
             "--no-playlist",
             url
         ]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=get_clean_env())
 
-    # Try standard mode first (returns full 1080p stream info)
-    result = _fetch(fallback=False)
-    if result.returncode != 0:
-        err = result.stderr
-        # If rate limited (HTTP 429) or forbidden (HTTP 403) on cloud datacenter, try mobile fallback
-        if "429" in err or "403" in err or "bot" in err.lower():
-            result = _fetch(fallback=True)
+    result = None
+    for mode in ("default", "cloud_embed", "mobile"):
+        result = _fetch(mode=mode)
+        if result.returncode == 0:
+            break
+        if not _is_youtube_block_error(result.stderr):
+            break
 
     if result.returncode != 0:
         err = result.stderr
-        if "429" in err or "403" in err or "bot" in err.lower():
+        if _is_youtube_block_error(err):
             raise Exception(
-                "YouTube is blocking requests from this server's cloud IP (HTTP 429 Too Many Requests).\n"
-                "Cloud hosts like Render/AWS are blocked by YouTube by default.\n\n"
-                "HOW TO FIX THIS:\n"
-                "1. Click ⚙️ AI Settings in the top bar.\n"
-                "2. Paste YouTube cookies (from the free 'Get cookies.txt LOCALLY' Chrome/Firefox extension) and click Save.\n"
-                "OR run ShortsCut AI directly on your Mac at http://localhost:5555 where your home IP is not blocked!"
+                "YouTube is blocking requests from this server's cloud IP (HTTP 429 / 403).\n"
+                "Cloud hosts like Render/AWS are blocked by YouTube unless authenticated.\n\n"
+                "3 WAYS TO FIX THIS:\n"
+                "1. Use '📁 Upload Video File' right below the URL box to upload your video directly (works 100% on Render!).\n"
+                "2. Click ⚙️ Settings → paste YouTube cookies (from 'Get cookies.txt LOCALLY' browser extension) → Save.\n"
+                "3. Or run ShortsCut AI locally on your Mac at http://localhost:5555 (home IP is never blocked)."
             )
         raise Exception(f"yt-dlp error: {err[:500]}")
 
@@ -124,9 +142,11 @@ def download_video(url, job_id):
     """Download video using yt-dlp."""
     output_path = TEMP_DIR / f"{job_id}.%(ext)s"
 
-    def _download(fallback=False):
-        fmt = "bestvideo+bestaudio/best" if fallback else "bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best[height<=1080]/best"
-        cmd = get_base_ytdlp_cmd(use_client_fallback=fallback) + [
+    def _download(mode="default"):
+        fmt = "bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best[height<=1080]/best"
+        if mode != "default":
+            fmt = "bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best"
+        cmd = get_base_ytdlp_cmd(client_mode=mode) + [
             "-f", fmt,
             "--merge-output-format", "mp4",
             "-o", str(output_path),
@@ -135,18 +155,20 @@ def download_video(url, job_id):
         ]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=get_clean_env())
 
-    result = _download(fallback=False)
-    if result.returncode != 0:
-        err = result.stderr
-        if "429" in err or "403" in err or "bot" in err.lower():
-            result = _download(fallback=True)
+    result = None
+    for mode in ("default", "cloud_embed", "mobile"):
+        result = _download(mode=mode)
+        if result.returncode == 0:
+            break
+        if not _is_youtube_block_error(result.stderr):
+            break
 
     if result.returncode != 0:
         err = result.stderr
-        if "429" in err or "403" in err or "bot" in err.lower():
+        if _is_youtube_block_error(err):
             raise Exception(
-                "YouTube blocked download on this cloud server (HTTP 429).\n"
-                "Please add YouTube cookies in ⚙️ Settings or run on http://localhost:5555."
+                "YouTube blocked the video download on this cloud server (HTTP 429 / 403).\n"
+                "Use '📁 Upload Video File' directly, add YouTube cookies in ⚙️ Settings, or run locally at http://localhost:5555."
             )
         raise Exception(f"Download failed: {err[:500]}")
 
@@ -1294,6 +1316,14 @@ def analyze_video():
     }
     has_ai = bool(ai_config.get("groq_key") or ai_config.get("gemini_key"))
 
+    # Sync YouTube cookies from browser localStorage (survives cloud container restarts)
+    yt_cookies = data.get("youtube_cookies", "").strip()
+    if yt_cookies:
+        try:
+            (BASE_DIR / "cookies.txt").write_text(yt_cookies)
+        except Exception:
+            pass
+
     if not url:
         return jsonify({"error": "No URL provided"}), 400
 
@@ -1402,6 +1432,108 @@ def analyze_video():
             jobs[job_id]["error"] = str(e)
 
     thread = threading.Thread(target=run_analysis, daemon=True)
+    thread.start()
+
+    return jsonify({"job_id": job_id, "status": "started"})
+
+
+@app.route("/api/analyze-upload", methods=["POST"])
+@app.route(f"{URL_PREFIX}/api/analyze-upload", methods=["POST"])
+def analyze_uploaded_video():
+    """Step 1 (Direct Upload): Upload a local video file and analyze highlights without YouTube."""
+    import threading
+
+    if "file" not in request.files:
+        return jsonify({"error": "No video file uploaded"}), 400
+
+    f = request.files["file"]
+    if not f or not f.filename:
+        return jsonify({"error": "No video file selected"}), 400
+
+    num_clips = int(request.form.get("num_clips", 5))
+    clip_duration = int(request.form.get("clip_duration", 12))
+    ai_config = {
+        "groq_key": request.form.get("groq_key", ""),
+        "gemini_key": request.form.get("gemini_key", "")
+    }
+
+    job_id = str(uuid.uuid4())[:8]
+    ext = Path(f.filename).suffix.lower() or ".mp4"
+    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"):
+        ext = ".mp4"
+    filepath = str(TEMP_DIR / f"{job_id}{ext}")
+    f.save(filepath)
+
+    title = Path(f.filename).stem
+    jobs[job_id] = {
+        "status": "analyzing_audio",
+        "progress": 25,
+        "title": title,
+        "filepath": filepath,
+        "ai_config": ai_config,
+        "transcript_text": "",
+        "timed_transcript": [],
+        "url": ""
+    }
+
+    def run_upload_analysis():
+        try:
+            video_duration = get_video_duration(filepath)
+            jobs[job_id]["video_duration"] = video_duration
+
+            # Extract a preview thumbnail
+            thumb_name = f"{job_id}_source_thumb.jpg"
+            thumb_path = DOWNLOADS_DIR / thumb_name
+            try:
+                subprocess.run([
+                    "ffmpeg", "-y", "-ss", str(min(2.0, max(0.0, video_duration / 4.0))),
+                    "-i", filepath, "-vframes", "1", "-q:v", "3", str(thumb_path)
+                ], capture_output=True, timeout=30)
+                if thumb_path.exists():
+                    jobs[job_id]["thumbnail"] = f"{URL_PREFIX}/api/download/{thumb_name}"
+            except Exception:
+                jobs[job_id]["thumbnail"] = ""
+
+            jobs[job_id]["status"] = "analyzing_audio"
+            jobs[job_id]["progress"] = 45
+            energies, duration = analyze_audio_energy(filepath, segment_duration=2.0)
+            jobs[job_id]["progress"] = 70
+
+            jobs[job_id]["status"] = "detecting_scenes"
+            jobs[job_id]["progress"] = 80
+            scene_changes = detect_scene_changes(filepath)
+            jobs[job_id]["progress"] = 90
+
+            jobs[job_id]["status"] = "finding_highlights"
+            highlights = find_highlight_segments(
+                energies, duration, scene_changes,
+                clip_duration=clip_duration,
+                num_clips=num_clips,
+                min_gap=max(15, clip_duration + 5)
+            )
+
+            segments = []
+            for i, (start, end, score) in enumerate(highlights):
+                segments.append({
+                    "id": i + 1,
+                    "start": round(start, 1),
+                    "end": round(end, 1),
+                    "duration": round(end - start, 1),
+                    "score": round(score, 1),
+                    "label": f"Highlight #{i+1}"
+                })
+
+            jobs[job_id].update({
+                "status": "analyzed",
+                "progress": 100,
+                "segments": segments,
+                "ai_used": False
+            })
+        except Exception as e:
+            jobs[job_id]["status"] = "error"
+            jobs[job_id]["error"] = str(e)
+
+    thread = threading.Thread(target=run_upload_analysis, daemon=True)
     thread.start()
 
     return jsonify({"job_id": job_id, "status": "started"})

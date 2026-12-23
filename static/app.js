@@ -140,6 +140,7 @@ analyzeBtn.addEventListener('click', async () => {
           url,
           num_clips: +$('#numClips').value,
           clip_duration: +$('#clipDuration').value,
+          youtube_cookies: localStorage.getItem('youtube_cookies') || '',
           ...aiKeys
         })
       });
@@ -172,6 +173,64 @@ analyzeBtn.addEventListener('click', async () => {
     analyzeBtn.disabled = false;
   }
 });
+
+// Direct local video file upload for Shorts Generator (bypasses YouTube cloud IP blocks)
+const uploadShortsVideoBtn = $('#uploadShortsVideoBtn');
+const shortsVideoFileInput = $('#shortsVideoFileInput');
+if (uploadShortsVideoBtn && shortsVideoFileInput) {
+  uploadShortsVideoBtn.addEventListener('click', () => shortsVideoFileInput.click());
+  shortsVideoFileInput.addEventListener('change', async () => {
+    const file = shortsVideoFileInput.files && shortsVideoFileInput.files[0];
+    if (!file) return;
+
+    analyzeBtn.disabled = true;
+    uploadShortsVideoBtn.disabled = true;
+    progressSection.classList.add('active');
+    step2.classList.remove('active');
+    step3.classList.remove('active');
+    step4.classList.remove('active');
+    statusLog.textContent = '';
+    setProgress(progressFill, progressLabel, progressPct, 'Uploading video file...', 10);
+    log(`📁 Uploading ${file.name}...`);
+
+    try {
+      const aiKeys = getAIKeys();
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('num_clips', $('#numClips').value);
+      formData.append('clip_duration', $('#clipDuration').value);
+      formData.append('groq_key', aiKeys.groq_key || '');
+      formData.append('gemini_key', aiKeys.gemini_key || '');
+
+      const res = await fetch(`${API}/analyze-upload`, {
+        method: 'POST',
+        body: formData
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Server returned an unexpected response while uploading video.');
+      }
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Upload failed');
+      }
+
+      const data = await res.json();
+      currentJobId = data.job_id;
+      log(`🆔 Job started: ${currentJobId}`);
+      await pollJobStatus(currentJobId);
+    } catch (err) {
+      log(`❌ Error: ${err.message}`);
+      toast(err.message, 'error');
+      setProgress(progressFill, progressLabel, progressPct, 'Failed', 0);
+      analyzeBtn.disabled = false;
+    } finally {
+      uploadShortsVideoBtn.disabled = false;
+      shortsVideoFileInput.value = '';
+    }
+  });
+}
 
 async function pollJobStatus(jobId) {
   let lastStatus = '';
