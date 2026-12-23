@@ -123,6 +123,8 @@ const STATUS_LABELS = {
   starting: '🚀 Starting up...',
   fetching_info: '📡 Fetching video info from YouTube...',
   downloading: '⬇️ Downloading video (this may take a few minutes)...',
+  extracting_transcript: '💬 Reading video audio captions...',
+  ai_analyzing: '🤖 AI analyzing best moments...',
   analyzing_audio: '🔊 Analyzing audio energy levels...',
   detecting_scenes: '🎬 Detecting scene changes...',
   finding_highlights: '🔍 Finding best highlight moments...',
@@ -472,6 +474,7 @@ generateBtn.addEventListener('click', async () => {
   try {
     toast('Generating shorts with thumbnails, titles & hashtags...', 'info');
 
+    const aiKeys = getAIKeys();
     const res = await fetch(`${API}/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -481,7 +484,8 @@ generateBtn.addEventListener('click', async () => {
           start: s.start,
           duration: s.duration,
           crop_position: s.crop_position || 50
-        }))
+        })),
+        ...aiKeys
       })
     });
 

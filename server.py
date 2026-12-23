@@ -439,93 +439,176 @@ def extract_thumbnail(input_path, thumb_path, start, crop_position=50,
     return thumb_path
 
 
-def generate_title_and_hashtags(video_title, clip_index, start_time, duration,
-                                 transcript_segment=None, ai_config=None):
-    """
-    Generate UNIQUE title, description and hashtags for each clip.
-    Analyzes what's actually being said in THIS specific clip.
-    """
-    # Try AI-powered generation first (uses actual transcript)
-    if transcript_segment and ai_config and len(transcript_segment.strip()) > 15:
+def get_chapter_for_time(chapters, ts):
+    """Return the YouTube chapter title covering timestamp ts, if any."""
+    if not chapters:
+        return ""
+    for ch in chapters:
         try:
-            result = ai_generate_metadata(video_title, transcript_segment,
-                                           clip_index, ai_config)
-            if result:
-                return result
+            s = float(ch.get("start_time", 0))
+            e = float(ch.get("end_time", s + 1))
+            if s <= ts < e:
+                return (ch.get("title") or "").strip()
+        except Exception:
+            continue
+    return ""
+
+
+def extract_clip_keyframes(clip_path, job_id, clip_index, count=3):
+    """Extract evenly-spaced small JPEG keyframes from a generated clip for vision AI."""
+    frames = []
+    if not clip_path or not os.path.exists(clip_path):
+        return frames
+    try:
+        dur = get_video_duration(clip_path)
+    except Exception:
+        dur = 10.0
+
+    ratios = [0.15, 0.50, 0.85] if count == 3 else [0.25, 0.75]
+    for idx, r in enumerate(ratios[:count]):
+        ts = max(0.2, min(dur - 0.2, dur * r))
+        frame_path = TEMP_DIR / f"{job_id}_kf_{clip_index}_{idx}.jpg"
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", clip_path,
+                "-frames:v", "1", "-vf", "scale=512:-2", "-q:v", "5",
+                str(frame_path)
+            ], capture_output=True, timeout=20)
+            if frame_path.exists() and frame_path.stat().st_size > 500:
+                frames.append(frame_path)
         except Exception:
             pass
+    return frames
 
-    # Fallback: extract key phrase from THIS clip's transcript
-    if transcript_segment and len(transcript_segment.strip()) > 20:
-        text = transcript_segment.strip()
 
-        # Split into sentences and find the most interesting one
-        sentences = re.split(r'[.!?]+', text)
-        sentences = [s.strip() for s in sentences if len(s.strip()) > 10]
+def transcribe_clip_audio_groq(clip_path, groq_key):
+    """Transcribe a short clip's exact spoken audio (any language) using Groq Whisper."""
+    if not groq_key or not clip_path or not os.path.exists(clip_path):
+        return ""
+    audio_path = TEMP_DIR / f"whisper_{uuid.uuid4().hex[:8]}.mp3"
+    try:
+        res = subprocess.run([
+            "ffmpeg", "-y", "-i", clip_path,
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            str(audio_path)
+        ], capture_output=True, timeout=30)
+        if res.returncode != 0 or not audio_path.exists():
+            return ""
+        from groq import Groq
+        client = Groq(api_key=groq_key)
+        with open(audio_path, "rb") as af:
+            tr = client.audio.transcriptions.create(
+                file=(audio_path.name, af.read()),
+                model="whisper-large-v3-turbo",
+                response_format="text"
+            )
+        return str(tr).strip() if tr else ""
+    except Exception as e:
+        print(f"Groq Whisper error: {e}")
+        return ""
+    finally:
+        audio_path.unlink(missing_ok=True)
 
-        # Pick the sentence with the most content words (most "interesting")
-        stopwords = {'the','a','an','and','or','but','in','on','at','to','for','of','is',
-                     'it','this','that','with','from','by','as','our','my','we','i','you',
-                     'ever','most','very','just','also','so','no','yes','not','be','was',
-                     'are','been','has','had','have','do','did','will','would','can','could',
-                     'its','they','them','then','than','there','here','what','when','where',
-                     'how','why','who','all','each','some','if','about','up','out','like',
-                     'dont','know','think','going','really','right','gonna','want','got',
-                     'yeah','okay','well','thing','things','get','one','two','dont','thats',
-                     'youre','were','hes','shes','theyre','weve','ive','im','lets','theres'}
+
+def generate_title_and_hashtags(video_title, clip_index, start_time, duration,
+                                 transcript_segment=None, ai_config=None,
+                                 clip_path=None, chapter_title="",
+                                 video_description="", used_titles=None, job_id="clip"):
+    """
+    Generate a highly relevant, UNIQUE title, description and hashtags for each clip
+    based on BOTH what is spoken in the clip's audio AND what is visually shown on screen.
+    """
+    ai_config = ai_config or {}
+    has_ai = bool(ai_config.get("groq_key") or ai_config.get("gemini_key"))
+    spoken = (transcript_segment or "").strip()
+
+    # If Groq key is available and subtitle text for this clip is missing/short,
+    # transcribe THIS clip's exact audio with Whisper (works for Hindi, Hinglish, English, etc.)
+    if ai_config.get("groq_key") and clip_path and len(spoken) < 25:
+        whisper_text = transcribe_clip_audio_groq(clip_path, ai_config["groq_key"])
+        if whisper_text and len(whisper_text) > len(spoken):
+            spoken = whisper_text
+
+    # Try AI multimodal (Video Frames + Audio Transcript) first
+    if has_ai and (spoken or clip_path or chapter_title):
+        try:
+            result = ai_generate_metadata(
+                video_title, spoken, clip_index, ai_config,
+                clip_path=clip_path, chapter_title=chapter_title,
+                video_description=video_description,
+                used_titles=used_titles or [], job_id=job_id
+            )
+            if result:
+                return result
+        except Exception as e:
+            print(f"AI metadata error: {e}")
+
+    # Smart non-AI fallback: extract clean phrase from THIS clip's spoken audio (supports English & Hindi/Unicode)
+    if spoken and len(spoken) > 12:
+        text = re.sub(r'\s+', ' ', spoken).strip()
+        # Split on sentence punctuation (including Hindi danda '।')
+        sentences = re.split(r'[.!?।\n]+', text)
+        sentences = [s.strip() for s in sentences if len(s.strip()) > 8]
+
+        stopwords = {
+            'the','a','an','and','or','but','in','on','at','to','for','of','is',
+            'it','this','that','with','from','by','as','our','my','we','i','you',
+            'ever','most','very','just','also','so','no','yes','not','be','was',
+            'are','been','has','had','have','do','did','will','would','can','could',
+            'its','they','them','then','than','there','here','what','when','where',
+            'how','why','who','all','each','some','if','about','up','out','like',
+            'dont','know','think','going','really','right','gonna','want','got',
+            'yeah','okay','well','thing','things','get','one','two','thats',
+            'youre','were','hes','shes','theyre','weve','ive','im','lets','theres',
+            # Common Hindi filler words
+            'है','हैं','था','थे','थी','को','की','के','का','में','से','पर','और',
+            'यह','वह','तो','भी','ही','ना','नहीं','एक','हम','आप','मैं','तुम',
+            'कर','रहे','रहा','रही','हो','गया','गई','गए','जो','कि','अब','अभी',
+            'तो','यार','भाई','गाइज','दोस्तों'
+        }
 
         best_sentence = ""
         best_score = 0
         for s in sentences:
             s_words = s.split()
-            content_count = sum(1 for w in s_words
-                               if w.lower().strip('.,!?\"\'-') not in stopwords
-                               and len(w.strip('.,!?\"\'-')) > 2)
-            if content_count > best_score:
-                best_score = content_count
+            content_count = sum(
+                1 for w in s_words
+                if w.lower().strip('.,!?"\'-।') not in stopwords
+                and len(w.strip('.,!?"\'-।')) > 2
+            )
+            # Prefer natural-length sentences (4-12 words)
+            length_bonus = 2 if 4 <= len(s_words) <= 12 else 0
+            if content_count + length_bonus > best_score:
+                best_score = content_count + length_bonus
                 best_sentence = s
 
-        # Build title from the key sentence (truncate to ~60 chars)
-        if best_sentence and len(best_sentence) > 10:
-            # Capitalize first letter
+        if best_sentence and len(best_sentence) > 8:
             key_phrase = best_sentence[0].upper() + best_sentence[1:]
-            if len(key_phrase) > 60:
-                key_phrase = key_phrase[:57].rsplit(' ', 1)[0] + '...'
-            title = f'{key_phrase} 🎬'
+            if len(key_phrase) > 58:
+                key_phrase = key_phrase[:55].rsplit(' ', 1)[0] + '...'
+            title = f"{chapter_title}: {key_phrase}" if (chapter_title and len(chapter_title) + len(key_phrase) < 62) else f"{key_phrase} 🎬"
         else:
-            # Use middle section of transcript as title
             words = text.split()
-            mid = max(0, len(words) // 4)
-            snippet_words = words[mid:mid+8]
-            snippet = ' '.join(snippet_words)
-            if len(snippet) > 60:
-                snippet = snippet[:57].rsplit(' ', 1)[0] + '...'
-            title = f'{snippet.capitalize()} 🎬'
+            snippet = ' '.join(words[:10])
+            if len(snippet) > 58:
+                snippet = snippet[:55].rsplit(' ', 1)[0] + '...'
+            title = f"{snippet[0].upper() + snippet[1:]} 🎬"
 
         if len(title) > 80:
             title = title[:77] + '...'
 
-        # Description: use first 2 sentences for context
-        desc_sentences = [s.strip() for s in re.split(r'[.!?]+', text) if len(s.strip()) > 5][:2]
-        desc = '. '.join(desc_sentences)
-        if len(desc) > 200:
-            desc = desc[:197].rsplit(' ', 1)[0] + '...'
-        if not desc:
-            desc = text[:200]
+        desc = text[:190].rsplit(' ', 1)[0] + ('...' if len(text) > 190 else '')
 
-        # Hashtags from unique content words in THIS clip
-        all_words = text.split()
-        content_words = [w for w in all_words
-                         if w.lower().strip('.,!?\"\'-') not in stopwords
-                         and len(w.strip('.,!?\"\'-')) > 3]
+        # Build hashtags from unique content words (keep ASCII/alphanumeric words for clean YouTube tags)
         seen_tags = set()
         hashtags = []
-        for w in content_words:
+        source_for_tags = f"{chapter_title} {text} {video_title}"
+        for w in source_for_tags.split():
             clean_w = re.sub(r'[^a-zA-Z0-9]', '', w)
-            if not clean_w:
+            if not clean_w or clean_w.lower() in stopwords or len(clean_w) < 3:
                 continue
             tag = '#' + clean_w.capitalize()
-            if tag.lower() not in seen_tags and len(tag) > 3:
+            if tag.lower() not in seen_tags:
                 seen_tags.add(tag.lower())
                 hashtags.append(tag)
                 if len(hashtags) >= 6:
@@ -534,42 +617,143 @@ def generate_title_and_hashtags(video_title, clip_index, start_time, duration,
         hashtags.extend(['#Shorts', '#YouTubeShorts'])
         return title, desc, hashtags[:10]
 
-    # Last resort: use timestamp + clip index (NOT video title copy)
+    # If no spoken text was found, use Chapter title if present
+    if chapter_title:
+        title = f"{chapter_title[:65]} 🎬"
+        desc = f"{chapter_title} — highlight from {video_title[:120]}"
+        tags = ['#' + re.sub(r'[^a-zA-Z0-9]', '', w).capitalize()
+                for w in chapter_title.split() if len(re.sub(r'[^a-zA-Z0-9]', '', w)) > 2][:5]
+        tags.extend(['#Shorts', '#YouTubeShorts'])
+        return title, desc, tags[:10]
+
+    # Clean contextual fallback using parts of the video title (better than "Moment at 1:30")
     mins = int(start_time // 60)
     secs = int(start_time % 60)
-    title = f"Moment at {mins}:{secs:02d} 🎬"
-    desc = f"Interesting moment from the video at {mins}:{secs:02d}"
-    hashtags = ['#Shorts', '#YouTubeShorts', '#Clips']
+    title_parts = [p.strip() for p in re.split(r'[|\-–—•]+', video_title or '') if len(p.strip()) > 3]
+    if title_parts:
+        part = title_parts[(clip_index - 1) % len(title_parts)]
+        if len(part) > 55:
+            part = part[:52].rsplit(' ', 1)[0] + '...'
+        title = f"{part} (Part {clip_index}) 🎬"
+    else:
+        title = f"Highlight #{clip_index} ({mins}:{secs:02d}) 🎬"
+    desc = f"Highlight from {video_title} ({mins}:{secs:02d})"
+    hashtags = ['#Shorts', '#YouTubeShorts', '#Viral', '#Trending']
     return title, desc, hashtags
 
 
-def ai_generate_metadata(video_title, transcript_segment, clip_index, ai_config):
-    """Use AI to generate UNIQUE title, description & hashtags from the clip's transcript."""
-    prompt = f"""You are a YouTube Shorts expert. Read this transcript from Clip #{clip_index} and create a UNIQUE title based on what the speaker is saying in THIS specific moment.
+def ai_generate_metadata(video_title, transcript_segment, clip_index, ai_config,
+                         clip_path=None, chapter_title="", video_description="",
+                         used_titles=None, job_id="clip"):
+    """Use Vision + Audio AI (Gemini or Groq) to write a specific title matching what is SPOKEN & SHOWN."""
+    import base64
 
-Transcript of this clip:
+    frames = extract_clip_keyframes(clip_path, job_id, clip_index, count=3) if clip_path else []
+    used_list = "\n".join(f"- {t}" for t in (used_titles or []) if t)
+    spoken_block = transcript_segment[:900] if transcript_segment else "(No speech detected — rely closely on the video frames!)"
+
+    prompt = f"""You are a viral YouTube Shorts title writer.
+You are given {"3 video frames from this Short clip AND " if frames else ""}the spoken audio transcript from Clip #{clip_index}.
+Create a SPECIFIC, catchy YouTube Shorts title that accurately describes what is ACTUALLY BEING SAID in the audio and/or SHOWN visually in this exact clip.
+
+Context:
+- Original Video Title: "{video_title}"
+- Chapter / Section: "{chapter_title or 'N/A'}"
+- Spoken Audio in THIS Clip:
 ---
-{transcript_segment[:800]}
+{spoken_block}
 ---
+{f"Already used titles for other clips (DO NOT repeat or sound similar):{chr(10)}{used_list}" if used_list else ""}
 
 Rules:
-1. The title MUST describe what's being discussed IN THIS CLIP ONLY
-2. DO NOT copy or paraphrase the original video title: "{video_title}"
-3. DO NOT use generic clickbait like "Wait for it", "You won't believe", "This is insane"
-4. The title should feel like a quote or key takeaway from what's being said
-5. Each clip should have a COMPLETELY DIFFERENT title — imagine you're writing a headline for a news article about this specific moment
+1. Title MUST directly match what the speaker is saying OR what is visually happening in these exact frames.
+2. DO NOT copy the original full video title verbatim.
+3. DO NOT use empty generic clickbait ("Wait for it", "You won't believe this", "Moment at 1:30").
+4. If the audio is in Hindi or Hinglish, write a natural, punchy Hinglish or clear English title (whichever is cleaner and more clickable for YouTube Shorts).
+5. Max 65 characters, 1-2 relevant emojis.
 
-Return ONLY a JSON object:
+Return ONLY valid JSON:
 {{
-  "title": "A unique, specific title about what's being said (max 65 chars, 1-2 emojis)",
-  "description": "1-2 sentences explaining what the speaker is discussing in this clip (max 180 chars)",
+  "title": "Specific, engaging title about what is spoken/shown in this clip (max 65 chars)",
+  "description": "1-2 sentences describing what happens/is said in this clip (max 180 chars)",
   "hashtags": ["#Topic1", "#Topic2", "#Topic3", "#Topic4", "#Topic5", "#Shorts", "#YouTubeShorts"]
-}}
+}}"""
 
-IMPORTANT: hashtags must be specific to the WORDS and TOPICS mentioned in the transcript, not generic.
-Return ONLY valid JSON, nothing else."""
+    result = None
+    gemini_key = ai_config.get("gemini_key", "")
+    groq_key = ai_config.get("groq_key", "")
 
-    result = ai_call(prompt, ai_config, max_tokens=400)
+    try:
+        # 1. Prefer Gemini Vision when Gemini key is present (sees video frames + reads audio transcript!)
+        if gemini_key:
+            try:
+                import google.generativeai as genai
+                from PIL import Image
+                genai.configure(api_key=gemini_key)
+                content_parts = [prompt]
+                opened_imgs = []
+                for fp in frames:
+                    try:
+                        img = Image.open(fp)
+                        opened_imgs.append(img)
+                        content_parts.append(img)
+                    except Exception:
+                        pass
+                for model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"):
+                    try:
+                        model = genai.GenerativeModel(model_name)
+                        resp = model.generate_content(content_parts)
+                        if resp and resp.text:
+                            result = resp.text
+                            break
+                    except Exception as me:
+                        print(f"Gemini {model_name} error: {me}")
+                for img in opened_imgs:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"Gemini vision metadata error: {e}")
+
+        # 2. Try Groq Vision (Llama 4 Scout) with keyframes + audio transcript, then Llama 3.3 text fallback
+        if not result and groq_key:
+            try:
+                from groq import Groq
+                client = Groq(api_key=groq_key)
+                if frames:
+                    try:
+                        msg_content = [{"type": "text", "text": prompt}]
+                        for fp in frames:
+                            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+                            msg_content.append({
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+                            })
+                        resp = client.chat.completions.create(
+                            model="meta-llama/llama-4-scout-17b-16e-instruct",
+                            messages=[{"role": "user", "content": msg_content}],
+                            max_tokens=400,
+                            temperature=0.7,
+                        )
+                        result = resp.choices[0].message.content
+                    except Exception as ve:
+                        print(f"Groq vision fallback: {ve}")
+
+                if not result and transcript_segment:
+                    resp = client.chat.completions.create(
+                        model="llama-3.3-70b-versatile",
+                        messages=[{"role": "user", "content": prompt}],
+                        max_tokens=400,
+                        temperature=0.7,
+                    )
+                    result = resp.choices[0].message.content
+            except Exception as e:
+                print(f"Groq metadata error: {e}")
+    finally:
+        for fp in frames:
+            fp.unlink(missing_ok=True)
+
     if not result:
         return None
 
@@ -577,17 +761,14 @@ Return ONLY valid JSON, nothing else."""
         json_match = re.search(r'\{.*\}', result, re.DOTALL)
         if json_match:
             data = json.loads(json_match.group())
-            title = data.get("title", "")[:80]
-            desc = data.get("description", "")[:200]
+            title = (data.get("title") or "").strip()[:80]
+            desc = (data.get("description") or "").strip()[:200]
             hashtags = data.get("hashtags", [])
-            # Verify title isn't just copying the video title
-            if title and hashtags:
+            if title and isinstance(hashtags, list) and hashtags:
                 title_lower = title.lower().strip()
-                vid_lower = video_title.lower().strip()
-                # If title is too similar to video title, reject and let fallback handle it
-                if title_lower == vid_lower or vid_lower in title_lower:
-                    return None
-                return title, desc or f"Clip {clip_index} highlights", hashtags[:10]
+                vid_lower = (video_title or "").lower().strip()
+                if title_lower != vid_lower:
+                    return title, desc or f"Clip {clip_index} highlights", hashtags[:10]
     except (json.JSONDecodeError, KeyError):
         pass
 
@@ -595,21 +776,27 @@ Return ONLY valid JSON, nothing else."""
 
 
 def get_transcript_for_segment(timed_segments, start, duration):
-    """Get the transcript text for a specific time segment with context."""
+    """Get clean, deduplicated spoken text for a specific time segment."""
     end = start + duration
-    words = []
+    lines = []
+    seen = set()
     for t, text in timed_segments:
-        # Include words within the clip timeframe (with small buffer)
         if start - 1 <= t <= end + 1:
-            words.append(text)
-    result = ' '.join(words)
-    # If we got very little text, expand the window
+            norm = text.strip()
+            if norm and norm.lower() not in seen:
+                seen.add(norm.lower())
+                lines.append(norm)
+    result = ' '.join(lines)
     if len(result) < 30:
-        words = []
+        lines = []
+        seen = set()
         for t, text in timed_segments:
             if start - 5 <= t <= end + 5:
-                words.append(text)
-        result = ' '.join(words)
+                norm = text.strip()
+                if norm and norm.lower() not in seen:
+                    seen.add(norm.lower())
+                    lines.append(norm)
+        result = ' '.join(lines)
     return result
 
 
@@ -617,11 +804,21 @@ def get_transcript_for_segment(timed_segments, start, duration):
 # AI Integration
 # ──────────────────────────────────────
 
-def extract_transcript(url, job_id):
-    """Extract transcript/subtitles from a YouTube video using yt-dlp."""
+def extract_transcript(url, job_id, video_lang=None):
+    """Extract clean, deduplicated subtitles (English, Hindi, or original language) using yt-dlp."""
     sub_path = TEMP_DIR / f"{job_id}_subs"
+    langs = []
+    if video_lang and isinstance(video_lang, str):
+        base_lang = video_lang.split("-")[0].lower()
+        if base_lang:
+            langs.append(base_lang)
+    for l in ("en", "hi", "en-US", "en-IN", "hi-IN"):
+        if l not in langs:
+            langs.append(l)
+
     cmd = get_base_ytdlp_cmd() + [
-        "--write-auto-sub", "--sub-lang", "en",
+        "--write-sub", "--write-auto-sub",
+        "--sub-lang", ",".join(langs),
         "--skip-download",
         "--sub-format", "vtt",
         "-o", str(sub_path),
@@ -630,37 +827,56 @@ def extract_transcript(url, job_id):
     ]
     subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=get_clean_env())
 
-    # Find the subtitle file
-    transcript_text = ""
+    # Prefer original language / English / Hindi VTT file (pick ONLY ONE best file so languages don't mix!)
+    vtt_files = list(TEMP_DIR.glob(f"{job_id}_subs*.vtt"))
+    selected_file = None
+    if vtt_files:
+        def _lang_priority(p):
+            name = p.name.lower()
+            if video_lang and f".{video_lang.split('-')[0].lower()}." in name:
+                return 0
+            if ".en." in name or ".en-us." in name or ".en-in." in name:
+                return 1
+            if ".hi." in name or ".hi-in." in name:
+                return 2
+            return 3
+        vtt_files.sort(key=_lang_priority)
+        selected_file = vtt_files[0]
+
+    transcript_parts = []
     timestamps = []
-    for f in TEMP_DIR.glob(f"{job_id}_subs*.vtt"):
+    last_clean = ""
+
+    if selected_file:
         try:
-            content = f.read_text(encoding='utf-8', errors='ignore')
-            # Parse VTT: extract text with timestamps
+            content = selected_file.read_text(encoding='utf-8', errors='ignore')
             lines = content.split('\n')
             current_time = None
             for line in lines:
                 line = line.strip()
-                # Match timestamp lines like 00:00:01.000 --> 00:00:03.000
                 ts_match = re.match(r'(\d{2}):(\d{2}):(\d{2})\.\d+\s*-->', line)
                 if ts_match:
                     h, m, s = int(ts_match.group(1)), int(ts_match.group(2)), int(ts_match.group(3))
                     current_time = h * 3600 + m * 60 + s
                 elif line and not line.startswith('WEBVTT') and not line.startswith('Kind:') \
-                     and not line.startswith('Language:') and not re.match(r'^\d+$', line) \
-                     and '-->' not in line:
-                    # Clean HTML tags
+                     and not line.startswith('Language:') and not line.startswith('NOTE') \
+                     and not re.match(r'^\d+$', line) and '-->' not in line:
                     clean = re.sub(r'<[^>]+>', '', line)
-                    if clean.strip():
-                        transcript_text += clean.strip() + " "
+                    clean = re.sub(r'&nbsp;|&#39;|&amp;|&quot;', ' ', clean)
+                    clean = re.sub(r'\s+', ' ', clean).strip()
+                    # Deduplicate rolling YouTube auto-caption lines
+                    if clean and clean != last_clean and clean not in last_clean:
+                        transcript_parts.append(clean)
                         if current_time is not None:
-                            timestamps.append((current_time, clean.strip()))
+                            timestamps.append((current_time, clean))
+                        last_clean = clean
         except Exception:
             pass
-        finally:
-            f.unlink(missing_ok=True)
 
-    return transcript_text.strip(), timestamps
+    for f in vtt_files:
+        f.unlink(missing_ok=True)
+
+    return ' '.join(transcript_parts).strip(), timestamps
 
 
 def ai_call(prompt, ai_config, max_tokens=1000):
@@ -1362,11 +1578,17 @@ def analyze_video():
             title = info.get("title", "Unknown")
             thumbnail = info.get("thumbnail", "")
             video_duration = info.get("duration", 0)
+            chapters = info.get("chapters") or []
+            video_description = info.get("description") or ""
+            video_lang = info.get("language") or ""
 
             jobs[job_id].update({
                 "title": title,
                 "thumbnail": thumbnail,
-                "video_duration": video_duration
+                "video_duration": video_duration,
+                "chapters": chapters,
+                "video_description": video_description,
+                "video_lang": video_lang
             })
 
             # Download
@@ -1376,23 +1598,19 @@ def analyze_video():
             jobs[job_id]["filepath"] = filepath
             jobs[job_id]["progress"] = 50
 
-            # Try AI-powered analysis if keys provided
+            # Always extract subtitles (English, Hindi, or original language) for accurate clip titles
             ai_segments = None
-            timed_transcript = []
-            transcript_text = ""
+            jobs[job_id]["status"] = "extracting_transcript"
+            jobs[job_id]["progress"] = 54
+            transcript_text, timed_transcript = extract_transcript(url, job_id, video_lang=video_lang)
 
-            if has_ai:
-                jobs[job_id]["status"] = "extracting_transcript"
-                jobs[job_id]["progress"] = 55
-                transcript_text, timed_transcript = extract_transcript(url, job_id)
-
-                if transcript_text:
-                    jobs[job_id]["status"] = "ai_analyzing"
-                    jobs[job_id]["progress"] = 70
-                    ai_segments = ai_find_highlights(
-                        transcript_text, timed_transcript, title,
-                        video_duration, clip_duration, num_clips, ai_config
-                    )
+            if has_ai and transcript_text:
+                jobs[job_id]["status"] = "ai_analyzing"
+                jobs[job_id]["progress"] = 70
+                ai_segments = ai_find_highlights(
+                    transcript_text, timed_transcript, title,
+                    video_duration, clip_duration, num_clips, ai_config
+                )
 
             # Store transcript data for later use in generate
             jobs[job_id]["transcript_text"] = transcript_text
@@ -1584,6 +1802,14 @@ def generate_shorts():
         return jsonify({"error": "No segments selected"}), 400
 
     video_title = job.get("title", "Video")
+    # Merge any fresh AI keys passed from ⚙️ Settings on Generate
+    ai_cfg = dict(job.get("ai_config") or {})
+    if data.get("groq_key"):
+        ai_cfg["groq_key"] = data.get("groq_key", "").strip()
+    if data.get("gemini_key"):
+        ai_cfg["gemini_key"] = data.get("gemini_key", "").strip()
+    job["ai_config"] = ai_cfg
+
     job["status"] = "generating"
     job["progress"] = 0
     job["gen_step"] = f"Starting generation of {len(segments)} clips..."
@@ -1591,7 +1817,10 @@ def generate_shorts():
 
     def run_generation():
         generated = []
+        used_titles = []
         total = len(segments)
+        chapters = job.get("chapters") or []
+        video_description = job.get("video_description") or ""
         try:
             for i, seg in enumerate(segments):
                 job["gen_step"] = f"Rendering 1080p clip {i+1} of {total}..."
@@ -1611,17 +1840,24 @@ def generate_shorts():
                 extract_thumbnail(filepath, thumb_path, start,
                                   crop_position=crop_pos)
 
-                # Generate title, description and hashtags (AI-powered if keys available)
+                # Generate title, description & hashtags from clip audio + video frames
+                job["gen_step"] = f"Writing title from audio & video (clip {i+1} of {total})..."
                 transcript_seg = ""
-                ai_cfg = job.get("ai_config")
                 timed = job.get("timed_transcript", [])
                 if timed:
                     transcript_seg = get_transcript_for_segment(timed, start, duration)
+                chapter_title = get_chapter_for_time(chapters, start)
 
                 title, description, hashtags = generate_title_and_hashtags(
                     video_title, i + 1, start, duration,
                     transcript_segment=transcript_seg,
-                    ai_config=ai_cfg)
+                    ai_config=ai_cfg,
+                    clip_path=output_path,
+                    chapter_title=chapter_title,
+                    video_description=video_description,
+                    used_titles=used_titles,
+                    job_id=job_id)
+                used_titles.append(title)
 
                 generated.append({
                     "id": i + 1,
