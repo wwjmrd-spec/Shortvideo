@@ -115,7 +115,10 @@ $TUNNEL_ARGS
 </plist>
 EOF
 
-# Reload services cleanly
+# Reload services cleanly (and remove any old capped ngrok LaunchAgent)
+NGROK_PLIST="$PLIST_DIR/com.shortscut.ngrok.plist"
+launchctl unload "$NGROK_PLIST" 2>/dev/null || true
+rm -f "$NGROK_PLIST"
 launchctl unload "$SERVER_PLIST" 2>/dev/null || true
 launchctl unload "$TUNNEL_PLIST" 2>/dev/null || true
 
@@ -126,6 +129,24 @@ sleep 1
 
 launchctl load -w "$SERVER_PLIST"
 launchctl load -w "$TUNNEL_PLIST"
+
+if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+  echo "⏳ Connecting permanent Cloudflare Named Tunnel..."
+  for i in $(seq 1 15); do
+    if grep -q "Registered tunnel connection" "$APP_DIR/tunnel.log" 2>/dev/null; then
+      echo ""
+      echo "✅ ShortsCut AI Permanent Cloudflare Tunnel is LIVE & ALWAYS-ON!"
+      echo "   Local URL:  http://localhost:5555"
+      echo "   Public URL: Open your configured subdomain (e.g. https://shorts.yourdomain.com)"
+      echo ""
+      echo "🎉 Unlimited bandwidth, permanent URL, auto-starts on reboot (no Antigravity needed)."
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "✅ Services loaded! Check $APP_DIR/tunnel.log to verify tunnel connection."
+  exit 0
+fi
 
 echo "⏳ Waiting for public HTTPS URL..."
 for i in $(seq 1 15); do
