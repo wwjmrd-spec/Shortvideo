@@ -70,6 +70,8 @@ EOF
 
 # 3. Create macOS LaunchAgent for Cloudflare Tunnel (remote HTTPS access from any device)
 if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+  # Extract just the raw token in case the user pasted the full cloudflared command
+  CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN##* }"
   TUNNEL_ARGS="    <string>$CLOUDFLARED_BIN</string>
     <string>tunnel</string>
     <string>--no-autoupdate</string>
