@@ -1475,9 +1475,10 @@ def editor_merge():
                 if volume != 1.0:
                     afilters.append(f"volume={volume}")
 
-                # 7. Noise reduction (global)
+                # 7. Noise reduction (global) — afftdn: nr is reduction strength [0.01..97], nf is noise floor [-80..-20]
                 if noise_reduction:
-                    afilters.append(f"afftdn=nf=-{noise_strength}")
+                    nr_db = max(1, min(60, noise_strength))
+                    afilters.append(f"afftdn=nr={nr_db}:nf=-25")
 
                 def _encode_segment(seg_out, ss_val, dur_val):
                     vf = ",".join(vfilters) if vfilters else "null"
