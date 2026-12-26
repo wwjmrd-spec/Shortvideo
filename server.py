@@ -1417,6 +1417,7 @@ def editor_merge():
                 vlog_num_png = DOWNLOADS_DIR / f"{job_id}_tag_vlognum.png"
                 create_glass_tag_png(f"VLOG #{vlog_number}", vlog_num_png, video_w=target_w, accent_dot=False)
 
+            vlog_tag_applied = False
             for i, clip in enumerate(clips):
                 editor_jobs[job_id]["progress"] = int((i / total) * 80)
 
@@ -1563,7 +1564,7 @@ def editor_merge():
                         else:
                             print(f"Chroma key error: {result.stderr[-300:]}")
 
-                # ── Part 1 Glass Tag ("In this Video" bottom-left) & Part 3 Vlog Number ("VLOG #N" top-left) ──
+                # ── Part 1 Glass Tag ("In this Video" bottom-left) & Part 3 First Clip Vlog Number ("VLOG #N" top-left) ──
                 tag_png = None
                 overlay_pos = None
                 if part_num == 1 and in_this_video_png and in_this_video_png.exists():
@@ -1571,8 +1572,9 @@ def editor_merge():
                     margin_x = max(24, int(target_w * 0.025))
                     margin_y = max(28, int(target_w * 0.028))
                     overlay_pos = f"{margin_x}:H-h-{margin_y}"
-                elif part_num == 3 and vlog_num_png and vlog_num_png.exists():
+                elif part_num == 3 and not vlog_tag_applied and vlog_num_png and vlog_num_png.exists():
                     tag_png = vlog_num_png
+                    vlog_tag_applied = True
                     margin_x = max(24, int(target_w * 0.025))
                     margin_y = max(24, int(target_w * 0.025))
                     overlay_pos = f"{margin_x}:{margin_y}"

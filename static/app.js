@@ -1105,7 +1105,9 @@ function updatePreviewOverlayBadges() {
     return;
   }
   edLiveInThisVideoTag.style.display = clip.part === 1 ? 'block' : 'none';
-  const showVlog = clip.part === 3 && Boolean(editorState.vlogNumber);
+  const firstPart3Clip = editorState.parts[3][0];
+  const isFirstPart3 = clip.part === 3 && firstPart3Clip && firstPart3Clip.id === clip.id;
+  const showVlog = isFirstPart3 && Boolean(editorState.vlogNumber);
   edLiveVlogTag.style.display = showVlog ? 'block' : 'none';
   if (showVlog) edLiveVlogTag.textContent = `VLOG #${editorState.vlogNumber}`;
 }
