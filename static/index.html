@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="AI-powered YouTube Shorts Generator & Video Editor — Turn any YouTube video into viral shorts or merge and edit clips">
   <title>ShortsCut AI — Shorts Generator & Video Editor</title>
-  <link rel="stylesheet" href="styles.css?v=20260813">
+  <link rel="stylesheet" href="styles.css?v=20261226">
 </head>
 <body>
 
@@ -142,57 +142,142 @@
     </div>
 
     <!-- ══════════════════════════════════════════════ -->
-    <!-- TAB 2: VIDEO EDITOR                           -->
+    <!-- TAB 2: VIDEO EDITOR (4-PART VLOG BUILDER)     -->
     <!-- ══════════════════════════════════════════════ -->
     <div class="tab-content" id="tabEditor">
 
-      <!-- STEP 1: Upload Clips -->
+      <!-- STEP 1: 4-Part Video Sections -->
       <section class="step">
         <div class="step-header">
           <div class="step-num">1</div>
-          <h2>Upload Video Clips</h2>
+          <h2>Build Your 4-Part Video</h2>
         </div>
-        <div class="card">
-          <div class="dropzone" id="editorDropzone">
-            <div class="dropzone-content">
-              <div class="dropzone-icon">📁</div>
-              <p class="dropzone-title">Drag & drop video files here</p>
-              <p class="dropzone-sub">or</p>
-              <button class="upload-btn" id="editorBrowseBtn">Browse Files</button>
-              <input type="file" id="editorFileInput" multiple accept="video/*" hidden>
-              <p class="dropzone-formats">MP4, MOV, AVI, MKV, WebM</p>
+
+        <div class="ed-parts-grid">
+
+          <!-- PART 1: In This Video (Hook / Teaser Clips) -->
+          <div class="card ed-part-card" data-part="1">
+            <div class="ed-part-header">
+              <div class="ed-part-badge part-1">PART 1</div>
+              <div>
+                <h3>In This Video (Hook Clips)</h3>
+                <p class="ed-part-sub">Plays very first · Adds bottom-left glass tag <strong>"In this Video"</strong></p>
+              </div>
+              <span class="ed-part-count" id="part1Count">0 clips</span>
             </div>
+            <div class="ed-part-dropzone" id="part1Dropzone" data-part="1">
+              <span>🎬</span>
+              <p>Drop teaser clips or</p>
+              <button type="button" class="upload-btn ed-part-browse" data-part="1">＋ Select Part 1 Videos</button>
+              <input type="file" id="part1FileInput" data-part="1" multiple accept="video/*" hidden>
+            </div>
+            <div class="ed-part-clips" id="part1ClipsList"></div>
           </div>
+
+          <!-- PART 2: Intro Video & Vlog Number -->
+          <div class="card ed-part-card" data-part="2">
+            <div class="ed-part-header">
+              <div class="ed-part-badge part-2">PART 2</div>
+              <div>
+                <h3>Intro Video &amp; Vlog Number</h3>
+                <p class="ed-part-sub">Plays after Part 1 · Vlog Number shows on Part 3 main videos</p>
+              </div>
+              <span class="ed-part-count" id="part2Count">0 clips</span>
+            </div>
+            <div class="ed-vlog-num-box">
+              <div class="ed-vlog-num-info">
+                <label for="vlogNumberInput">🔢 Vlog Number</label>
+                <span>Shown on Part 3 Main Videos</span>
+              </div>
+              <div class="ed-vlog-num-controls">
+                <button type="button" class="ed-num-step" id="vlogNumDec" title="Decrease">−</button>
+                <input type="number" id="vlogNumberInput" class="ed-vlog-num-input" value="1" min="1" max="9999" step="1" placeholder="1">
+                <button type="button" class="ed-num-step" id="vlogNumInc" title="Increase">＋</button>
+              </div>
+            </div>
+            <div class="ed-part-dropzone" id="part2Dropzone" data-part="2">
+              <span>🚀</span>
+              <p>Drop intro video or</p>
+              <button type="button" class="upload-btn ed-part-browse" data-part="2">＋ Select Intro Video</button>
+              <input type="file" id="part2FileInput" data-part="2" multiple accept="video/*" hidden>
+            </div>
+            <div class="ed-part-clips" id="part2ClipsList"></div>
+          </div>
+
+          <!-- PART 3: Main Videos (Trim Both Sides + Vlog Number) -->
+          <div class="card ed-part-card" data-part="3">
+            <div class="ed-part-header">
+              <div class="ed-part-badge part-3">PART 3</div>
+              <div>
+                <h3>Main Videos</h3>
+                <p class="ed-part-sub">Trim from both sides (Start &amp; End) · Shows <strong>VLOG #<span id="vlogNumPreviewLabel">1</span></strong></p>
+              </div>
+              <span class="ed-part-count" id="part3Count">0 clips</span>
+            </div>
+            <div class="ed-part-dropzone" id="part3Dropzone" data-part="3">
+              <span>🎥</span>
+              <p>Drop main vlog videos or</p>
+              <button type="button" class="upload-btn ed-part-browse" data-part="3">＋ Select Main Videos</button>
+              <input type="file" id="part3FileInput" data-part="3" multiple accept="video/*" hidden>
+            </div>
+            <div class="ed-part-clips" id="part3ClipsList"></div>
+          </div>
+
+          <!-- PART 4: End Screen -->
+          <div class="card ed-part-card" data-part="4">
+            <div class="ed-part-header">
+              <div class="ed-part-badge part-4">PART 4</div>
+              <div>
+                <h3>End Screen</h3>
+                <p class="ed-part-sub">Plays at the very end of the final exported video</p>
+              </div>
+              <span class="ed-part-count" id="part4Count">0 clips</span>
+            </div>
+            <div class="ed-part-dropzone" id="part4Dropzone" data-part="4">
+              <span>🏁</span>
+              <p>Drop end screen video or</p>
+              <button type="button" class="upload-btn ed-part-browse" data-part="4">＋ Select End Screen</button>
+              <input type="file" id="part4FileInput" data-part="4" multiple accept="video/*" hidden>
+            </div>
+            <div class="ed-part-clips" id="part4ClipsList"></div>
+          </div>
+
         </div>
+
+        <!-- Hidden legacy inputs for compatibility -->
+        <input type="file" id="editorFileInput" multiple accept="video/*" hidden>
       </section>
 
       <!-- STEP 2: Preview & Edit -->
       <section class="step editor-clips-section" id="editorClipsSection">
         <div class="step-header">
           <div class="step-num">2</div>
-          <h2>Preview &amp; Edit</h2>
+          <h2>Preview, Trim &amp; Export</h2>
           <span class="clip-count" id="editorClipCount">0 clips</span>
         </div>
         <div class="card">
 
-          <!-- Preview Player -->
+          <!-- Preview Player with Live Glass Overlay Preview -->
           <div class="ed-preview-wrap">
             <div class="ed-play-controls">
-              <button class="ed-play-all-btn" id="edPlayAllBtn" title="Play all clips in sequence">▶ Play All</button>
+              <button class="ed-play-all-btn" id="edPlayAllBtn" title="Play all 4 parts in sequence">▶ Play All (1→4)</button>
               <span class="ed-now-playing" id="edNowPlaying"></span>
             </div>
             <video class="ed-preview-player" id="edPreviewPlayer" controls></video>
+            <!-- Live preview overlays (mirror the exported video tags) -->
+            <div class="ed-live-glass-tag bottom-left" id="edLiveInThisVideoTag" style="display:none">In this Video</div>
+            <div class="ed-live-glass-tag top-left" id="edLiveVlogTag" style="display:none">VLOG #1</div>
             <div class="ed-preview-empty" id="edPreviewEmpty">
               <span>🎬</span>
-              <p>Upload clips to start editing</p>
+              <p>Select videos in Parts 1–4 above to preview &amp; trim</p>
             </div>
           </div>
 
-          <!-- Timeline Strip -->
+          <!-- Unified Timeline Strip (Part 1 → Part 2 → Part 3 → Part 4) -->
           <div class="ed-timeline-wrap">
             <div class="ed-toolbar">
               <button class="editor-action-btn silence-btn" id="removeSilenceBtn" title="AI removes silent parts">🤫 Remove Silence</button>
-              <button class="editor-action-btn" id="addMoreClipsBtn" title="Add more clips">＋ Add Clips</button>
+              <button class="editor-action-btn" id="addMoreClipsBtn" title="Add more Main (Part 3) clips">＋ Add Main Clips</button>
               <button class="editor-action-btn" id="addGreenScreenBtn" title="Add Green Screen Clip">🟩 Green Screen</button>
             </div>
             <input type="file" id="overlayFileInput" accept="video/*" hidden>
@@ -357,7 +442,7 @@
 
   <div class="toast-box" id="toastBox"></div>
 
-  <script src="app.js?v=20261224e"></script>
+  <script src="app.js?v=20261226"></script>
 
   <script>
   // ── API Server Config Logic ──

@@ -1166,14 +1166,122 @@ def detect_silence():
     })
 
 
+def create_glass_tag_png(text, out_png_path, video_w=1920, accent_dot=False):
+    """Render a crisp 2x-supersampled frosted-glass transparent pill badge PNG using Pillow."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    scale = 2
+    base_font_size = max(24, min(44, int(video_w * 0.023)))
+    font_size = base_font_size * scale
+
+    font = None
+    for fp in (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if os.path.exists(fp):
+            try:
+                font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    # Measure text
+    tmp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tmp)
+    bbox = tdraw.textbbox((0, 0), text, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+
+    pad_x = int(font_size * 0.85)
+    pad_y = int(font_size * 0.42)
+    dot_space = int(font_size * 0.65) if accent_dot else 0
+    shadow_pad = 10 * scale
+
+    pill_w = text_w + pad_x * 2 + dot_space
+    pill_h = text_h + pad_y * 2
+    canvas_w = pill_w + shadow_pad * 2
+    canvas_h = pill_h + shadow_pad * 2
+    radius = pill_h // 2
+
+    img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    x0, y0 = shadow_pad, shadow_pad
+    x1, y1 = x0 + pill_w, y0 + pill_h
+
+    # Soft outer drop shadow
+    draw.rounded_rectangle(
+        [x0, y0 + 4 * scale, x1, y1 + 4 * scale],
+        radius=radius,
+        fill=(0, 0, 0, 75),
+    )
+
+    # Frosted translucent glass body
+    draw.rounded_rectangle(
+        [x0, y0, x1, y1],
+        radius=radius,
+        fill=(18, 22, 36, 138),
+        outline=(255, 255, 255, 115),
+        width=max(2, int(1.5 * scale)),
+    )
+
+    # Subtle top glass highlight sheen
+    draw.rounded_rectangle(
+        [x0 + 3 * scale, y0 + 2 * scale, x1 - 3 * scale, y0 + pill_h // 2],
+        radius=max(4, radius // 2),
+        fill=(255, 255, 255, 26),
+    )
+
+    # Optional glowing indicator dot (gives a premium live/vlog feel)
+    text_x = x0 + pad_x
+    if accent_dot:
+        dot_r = int(font_size * 0.18)
+        dot_cx = x0 + pad_x + dot_r
+        dot_cy = (y0 + y1) // 2
+        draw.ellipse(
+            [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
+            fill=(255, 95, 109, 235),
+        )
+        text_x += dot_space
+
+    text_y = y0 + (pill_h - text_h) // 2 - bbox[1]
+    # Crisp text shadow + pure white label
+    draw.text((text_x + 2, text_y + 2), text, font=font, fill=(0, 0, 0, 140))
+    draw.text((text_x, text_y), text, font=font, fill=(255, 255, 255, 248))
+
+    # Downscale 2x -> 1x with Lanczos for razor-sharp anti-aliased edges
+    final_img = img.resize((canvas_w // scale, canvas_h // scale), Image.LANCZOS)
+    final_img.save(str(out_png_path), "PNG")
+    return out_png_path
+
+
+def clip_has_audio(filepath):
+    """Return True if the media file contains an audio stream."""
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "a",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(filepath)],
+            capture_output=True, text=True, timeout=20
+        )
+        return bool(probe.stdout.strip())
+    except Exception:
+        return True
+
+
 @app.route("/api/editor/merge", methods=["POST"])
 @app.route(f"{URL_PREFIX}/api/editor/merge", methods=["POST"])
 def editor_merge():
-    """Merge clips with edits: trim, crop, rotate, volume, noise reduction."""
+    """Merge 4-part vlog clips with glass tags, trim from both sides, crop, rotate, volume & noise reduction."""
     import threading
 
     data = request.json
     clips = data.get("clips", [])
+    vlog_number = str(data.get("vlog_number", "")).strip()
     noise_reduction = data.get("noise_reduction", False)
     noise_strength = int(data.get("noise_strength", 15))
     output_resolution = data.get("output_resolution", "1920:1080")
@@ -1185,6 +1293,9 @@ def editor_merge():
     if not clips:
         return jsonify({"error": "No clips provided"}), 400
 
+    # Ensure strict Part 1 -> Part 2 -> Part 3 -> Part 4 order while preserving order within each part
+    clips = sorted(clips, key=lambda c: int(c.get("part", 3)))
+
     job_id = str(uuid.uuid4())[:8]
     editor_jobs[job_id] = {
         "status": "processing",
@@ -1194,9 +1305,26 @@ def editor_merge():
     }
 
     def process_merge():
+        in_this_video_png = None
+        vlog_num_png = None
         try:
             processed_files = []
             total = len(clips)
+
+            # Determine target canvas width for sizing glass badges
+            if output_resolution and output_resolution != "original" and ":" in output_resolution:
+                target_w = int(output_resolution.split(":")[0])
+            else:
+                target_w = 1920
+
+            # Pre-generate reusable frosted-glass overlay PNGs once per merge job
+            if any(int(c.get("part", 3)) == 1 for c in clips):
+                in_this_video_png = DOWNLOADS_DIR / f"{job_id}_tag_inthisvideo.png"
+                create_glass_tag_png("In this Video", in_this_video_png, video_w=target_w, accent_dot=True)
+
+            if vlog_number and any(int(c.get("part", 3)) == 3 for c in clips):
+                vlog_num_png = DOWNLOADS_DIR / f"{job_id}_tag_vlognum.png"
+                create_glass_tag_png(f"VLOG #{vlog_number}", vlog_num_png, video_w=target_w, accent_dot=False)
 
             for i, clip in enumerate(clips):
                 editor_jobs[job_id]["progress"] = int((i / total) * 80)
@@ -1205,6 +1333,9 @@ def editor_merge():
                 if not src.exists():
                     raise FileNotFoundError(f"Clip not found: {clip['filename']}")
 
+                part_num = int(clip.get("part", 3))
+                has_audio = clip_has_audio(src)
+
                 out_name = f"{job_id}_proc_{i}.mp4"
                 out_path = DOWNLOADS_DIR / out_name
 
@@ -1212,13 +1343,14 @@ def editor_merge():
                 vfilters = []
                 afilters = []
 
-                # 1. Trim
-                trim_start = float(clip.get("trim_start", 0))
-                trim_end = float(clip.get("trim_end", 0))
+                # 1. Trim (both sides: trim_start & trim_end)
+                trim_start = max(0.0, float(clip.get("trim_start", 0) or 0))
+                trim_end = float(clip.get("trim_end", 0) or 0)
+                trim_dur = (trim_end - trim_start) if (trim_end > trim_start + 0.05) else 0.0
 
                 # 2. Cut middle (remove a section)
-                cut_from = float(clip.get("cut_from", 0))
-                cut_to = float(clip.get("cut_to", 0))
+                cut_from = float(clip.get("cut_from", 0) or 0)
+                cut_to = float(clip.get("cut_to", 0) or 0)
 
                 # 3. Crop
                 crop = clip.get("crop", "none")
@@ -1233,7 +1365,7 @@ def editor_merge():
                         vfilters.append(f"crop={ratio_map[crop]}")
 
                 # 4. Rotate
-                rotate = int(clip.get("rotate", 0))
+                rotate = int(clip.get("rotate", 0) or 0)
                 if rotate == 90:
                     vfilters.append("transpose=1")
                 elif rotate == 180:
@@ -1245,6 +1377,7 @@ def editor_merge():
                 if output_resolution and output_resolution != "original":
                     vfilters.append(f"scale={output_resolution}:force_original_aspect_ratio=decrease:flags=lanczos")
                     vfilters.append(f"pad={output_resolution}:(ow-iw)/2:(oh-ih)/2:color=black")
+                vfilters.append("fps=30")
 
                 # 6. Volume
                 volume = float(clip.get("volume", 100)) / 100.0
@@ -1255,37 +1388,39 @@ def editor_merge():
                 if noise_reduction:
                     afilters.append(f"afftdn=nf=-{noise_strength}")
 
-                # Handle cut from middle
-                if cut_from > 0 and cut_to > 0 and cut_to > cut_from:
-                    # Split into two parts and concat
+                def _encode_segment(seg_out, ss_val, dur_val):
                     vf = ",".join(vfilters) if vfilters else "null"
                     af = ",".join(afilters) if afilters else "anull"
+                    cmd = ["ffmpeg", "-y"]
+                    if ss_val > 0:
+                        cmd += ["-ss", f"{ss_val:.3f}"]
+                    cmd += ["-i", str(src)]
+                    if not has_audio:
+                        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+                    if dur_val > 0:
+                        cmd += ["-t", f"{dur_val:.3f}"]
+                    if has_audio:
+                        cmd += ["-vf", vf, "-af", af]
+                    else:
+                        cmd += ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf, "-shortest"]
+                    cmd += [
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                        str(seg_out)
+                    ]
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"ffmpeg error on clip {i+1}: {res.stderr[-500:]}")
 
+                # Handle cut from middle
+                if cut_from > trim_start and cut_to > cut_from:
                     part1 = DOWNLOADS_DIR / f"{job_id}_part1_{i}.mp4"
                     part2 = DOWNLOADS_DIR / f"{job_id}_part2_{i}.mp4"
 
-                    # Part 1: start to cut_from
-                    cmd1 = ["ffmpeg", "-y", "-i", str(src)]
-                    if trim_start > 0:
-                        cmd1 += ["-ss", str(trim_start)]
-                    cmd1 += ["-to", str(cut_from - trim_start)]
-                    cmd1 += ["-vf", vf, "-af", af,
-                             "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                             "-c:a", "aac", "-b:a", "192k", str(part1)]
+                    _encode_segment(part1, trim_start, cut_from - trim_start)
+                    p2_dur = (trim_end - cut_to) if (trim_end > cut_to) else 0.0
+                    _encode_segment(part2, cut_to, p2_dur)
 
-                    # Part 2: cut_to to end
-                    cmd2 = ["ffmpeg", "-y", "-i", str(src),
-                            "-ss", str(cut_to)]
-                    if trim_end > 0:
-                        cmd2 += ["-to", str(trim_end - cut_to)]
-                    cmd2 += ["-vf", vf, "-af", af,
-                             "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                             "-c:a", "aac", "-b:a", "192k", str(part2)]
-
-                    subprocess.run(cmd1, capture_output=True, timeout=300)
-                    subprocess.run(cmd2, capture_output=True, timeout=300)
-
-                    # Concat the two parts
                     concat_file = DOWNLOADS_DIR / f"{job_id}_concat_{i}.txt"
                     concat_file.write_text(f"file '{part1}'\nfile '{part2}'\n")
 
@@ -1294,30 +1429,11 @@ def editor_merge():
                             "-c", "copy", str(out_path)]
                     subprocess.run(cmd3, capture_output=True, timeout=300)
 
-                    # Cleanup
                     part1.unlink(missing_ok=True)
                     part2.unlink(missing_ok=True)
                     concat_file.unlink(missing_ok=True)
                 else:
-                    # Normal processing
-                    vf = ",".join(vfilters) if vfilters else "null"
-                    af = ",".join(afilters) if afilters else "anull"
-
-                    cmd = ["ffmpeg", "-y", "-i", str(src)]
-                    if trim_start > 0:
-                        cmd += ["-ss", str(trim_start)]
-                    if trim_end > 0:
-                        cmd += ["-to", str(trim_end - trim_start)]
-                    cmd += ["-vf", vf, "-af", af,
-                            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                            "-c:a", "aac", "-b:a", "192k",
-                            str(out_path)]
-
-                    result = subprocess.run(cmd, capture_output=True,
-                                            text=True, timeout=300)
-                    if result.returncode != 0:
-                        raise RuntimeError(
-                            f"ffmpeg error on clip {i+1}: {result.stderr[-500:]}")
+                    _encode_segment(out_path, trim_start, trim_dur)
 
                 # ── Chroma Key Overlay ──
                 overlay_data = clip.get("overlay")
@@ -1326,13 +1442,11 @@ def editor_merge():
                     if overlay_src.exists():
                         ovr_out = DOWNLOADS_DIR / f"{job_id}_ovr_{i}.mp4"
                         key_color = overlay_data.get("color", "#00FF00")
-                        # Convert hex to 0xRRGGBB for ffmpeg
                         if key_color.startswith("#"):
                             key_color = "0x" + key_color[1:]
                         similarity = float(overlay_data.get("similarity", 0.3))
                         blend_val = float(overlay_data.get("blend", 0.1))
 
-                        # Use chromakey on overlay, then composite onto base
                         filter_complex = (
                             f"[1:v]chromakey={key_color}:{similarity}:{blend_val},"
                             f"scale=iw:ih:force_original_aspect_ratio=decrease[ovr];"
@@ -1345,18 +1459,50 @@ def editor_merge():
                             "-i", str(overlay_src),
                             "-filter_complex", filter_complex,
                             "-map", "[out]", "-map", "0:a?",
-                            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                            "-c:a", "aac", "-b:a", "192k",
+                            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
                             "-pix_fmt", "yuv420p",
                             str(ovr_out)
                         ]
-                        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
                         if result.returncode == 0 and ovr_out.exists():
                             out_path.unlink(missing_ok=True)
                             ovr_out.rename(out_path)
-                            print(f"Chroma key overlay applied to clip {i+1}")
                         else:
                             print(f"Chroma key error: {result.stderr[-300:]}")
+
+                # ── Part 1 Glass Tag ("In this Video" bottom-left) & Part 3 Vlog Number ("VLOG #N" top-left) ──
+                tag_png = None
+                overlay_pos = None
+                if part_num == 1 and in_this_video_png and in_this_video_png.exists():
+                    tag_png = in_this_video_png
+                    margin_x = max(24, int(target_w * 0.025))
+                    margin_y = max(28, int(target_w * 0.028))
+                    overlay_pos = f"{margin_x}:H-h-{margin_y}"
+                elif part_num == 3 and vlog_num_png and vlog_num_png.exists():
+                    tag_png = vlog_num_png
+                    margin_x = max(24, int(target_w * 0.025))
+                    margin_y = max(24, int(target_w * 0.025))
+                    overlay_pos = f"{margin_x}:{margin_y}"
+
+                if tag_png and overlay_pos and out_path.exists():
+                    tag_out = DOWNLOADS_DIR / f"{job_id}_tag_{i}.mp4"
+                    tag_cmd = [
+                        "ffmpeg", "-y",
+                        "-i", str(out_path),
+                        "-i", str(tag_png),
+                        "-filter_complex", f"[0:v][1:v]overlay={overlay_pos}[out]",
+                        "-map", "[out]", "-map", "0:a?",
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                        "-c:a", "copy",
+                        str(tag_out)
+                    ]
+                    tag_res = subprocess.run(tag_cmd, capture_output=True, text=True, timeout=600)
+                    if tag_res.returncode == 0 and tag_out.exists():
+                        out_path.unlink(missing_ok=True)
+                        tag_out.rename(out_path)
+                    else:
+                        print(f"Glass tag overlay error on clip {i+1}: {tag_res.stderr[-300:]}")
 
                 processed_files.append(out_path)
 
@@ -1505,6 +1651,11 @@ def editor_merge():
         except Exception as e:
             editor_jobs[job_id]["status"] = "error"
             editor_jobs[job_id]["error"] = str(e)
+        finally:
+            if in_this_video_png:
+                in_this_video_png.unlink(missing_ok=True)
+            if vlog_num_png:
+                vlog_num_png.unlink(missing_ok=True)
 
     thread = threading.Thread(target=process_merge, daemon=True)
     thread.start()

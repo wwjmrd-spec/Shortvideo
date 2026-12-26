@@ -795,71 +795,132 @@ document.querySelectorAll('.tab').forEach(tab => {
 });
 
 // ═══════════════════════════════════════
-// VIDEO EDITOR
+// VIDEO EDITOR (4-PART VLOG BUILDER)
 // ═══════════════════════════════════════
+const PART_META = {
+  1: { name: 'Part 1: In This Video', short: 'P1', cls: 'part-1' },
+  2: { name: 'Part 2: Intro',         short: 'P2', cls: 'part-2' },
+  3: { name: 'Part 3: Main Video',    short: 'P3', cls: 'part-3' },
+  4: { name: 'Part 4: End Screen',    short: 'P4', cls: 'part-4' },
+};
+
 const editorState = {
-  clips: [],       // { id, filename, original_name, duration, width, height, objectUrl, trim_start, trim_end, cut_from, cut_to, crop, rotate, volume }
+  parts: { 1: [], 2: [], 3: [], 4: [] },
+  clips: [], // Flattened in strict Part 1 -> Part 2 -> Part 3 -> Part 4 order
+  vlogNumber: '1',
   mergeJobId: null
 };
 
-const edDropzone     = $('#editorDropzone');
-const edBrowseBtn    = $('#editorBrowseBtn');
-const edFileInput    = $('#editorFileInput');
-const edClipsSection = $('#editorClipsSection');
-const edClipsList    = $('#editorClipsList');
-const edClipCount    = $('#editorClipCount');
-const mergeBtn       = $('#mergeBtn');
-const noiseReduction = $('#noiseReduction');
-const noiseStrength  = $('#noiseStrength');
-const noiseStrWrap   = $('#noiseStrengthWrap');
-const noiseStrVal    = $('#noiseStrengthVal');
+function syncOrderedClips() {
+  editorState.clips = [
+    ...editorState.parts[1],
+    ...editorState.parts[2],
+    ...editorState.parts[3],
+    ...editorState.parts[4]
+  ];
+}
+
+const edFileInput      = $('#editorFileInput');
+const edClipsSection   = $('#editorClipsSection');
+const edClipCount      = $('#editorClipCount');
+const mergeBtn         = $('#mergeBtn');
+const noiseReduction   = $('#noiseReduction');
+const noiseStrength    = $('#noiseStrength');
+const noiseStrWrap     = $('#noiseStrengthWrap');
+const noiseStrVal      = $('#noiseStrengthVal');
 const mergeProgSection = $('#mergeProgressSection');
-const mergeProgLabel = $('#mergeProgressLabel');
-const mergeProgPct   = $('#mergeProgressPct');
-const mergeProgFill  = $('#mergeProgressFill');
-const edResultSection = $('#editorResultSection');
-const edResultVideo  = $('#editorResultVideo');
-const edDownloadBtn  = $('#editorDownloadBtn');
+const mergeProgLabel   = $('#mergeProgressLabel');
+const mergeProgPct     = $('#mergeProgressPct');
+const mergeProgFill    = $('#mergeProgressFill');
+const edResultSection  = $('#editorResultSection');
+const edResultVideo    = $('#editorResultVideo');
+const edDownloadBtn    = $('#editorDownloadBtn');
 
-// ── Dropzone ──
-edDropzone.addEventListener('click', () => edFileInput.click());
-edBrowseBtn.addEventListener('click', (e) => { e.stopPropagation(); edFileInput.click(); });
+// ── Vlog Number Editor (in Part 2, appears on Part 3 videos) ──
+const vlogNumberInput     = $('#vlogNumberInput');
+const vlogNumDec          = $('#vlogNumDec');
+const vlogNumInc          = $('#vlogNumInc');
+const vlogNumPreviewLabel = $('#vlogNumPreviewLabel');
+const edLiveInThisVideoTag = $('#edLiveInThisVideoTag');
+const edLiveVlogTag        = $('#edLiveVlogTag');
 
-edDropzone.addEventListener('dragover', (e) => { e.preventDefault(); edDropzone.classList.add('drag-over'); });
-edDropzone.addEventListener('dragleave', () => edDropzone.classList.remove('drag-over'));
-edDropzone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  edDropzone.classList.remove('drag-over');
-  if (e.dataTransfer.files.length) uploadEditorFiles(e.dataTransfer.files);
+function updateVlogNumberDisplay() {
+  const val = vlogNumberInput ? String(vlogNumberInput.value || '').trim() : '';
+  editorState.vlogNumber = val;
+  if (vlogNumPreviewLabel) vlogNumPreviewLabel.textContent = val || '—';
+  if (edLiveVlogTag) edLiveVlogTag.textContent = val ? `VLOG #${val}` : '';
+  updatePreviewOverlayBadges();
+}
+
+if (vlogNumberInput) {
+  vlogNumberInput.addEventListener('input', updateVlogNumberDisplay);
+  vlogNumberInput.addEventListener('change', updateVlogNumberDisplay);
+}
+if (vlogNumDec && vlogNumberInput) {
+  vlogNumDec.addEventListener('click', () => {
+    const cur = parseInt(vlogNumberInput.value, 10) || 1;
+    vlogNumberInput.value = Math.max(1, cur - 1);
+    updateVlogNumberDisplay();
+  });
+}
+if (vlogNumInc && vlogNumberInput) {
+  vlogNumInc.addEventListener('click', () => {
+    const cur = parseInt(vlogNumberInput.value, 10) || 0;
+    vlogNumberInput.value = cur + 1;
+    updateVlogNumberDisplay();
+  });
+}
+
+// ── Wire Up All 4 Part Dropzones & File Inputs ──
+[1, 2, 3, 4].forEach(partNum => {
+  const dz = $(`#part${partNum}Dropzone`);
+  const inp = $(`#part${partNum}FileInput`);
+  const btn = dz ? dz.querySelector('.ed-part-browse') : null;
+
+  if (dz && inp) {
+    dz.addEventListener('click', () => inp.click());
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); inp.click(); });
+
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dz.classList.remove('drag-over');
+      if (e.dataTransfer.files.length) uploadEditorFiles(e.dataTransfer.files, partNum);
+    });
+
+    inp.addEventListener('change', () => {
+      if (inp.files.length) uploadEditorFiles(inp.files, partNum);
+      inp.value = '';
+    });
+  }
 });
 
-edFileInput.addEventListener('change', () => {
-  if (edFileInput.files.length) uploadEditorFiles(edFileInput.files);
-  edFileInput.value = '';
-});
+// Legacy file input defaults to Part 3 (Main Videos)
+if (edFileInput) {
+  edFileInput.addEventListener('change', () => {
+    if (edFileInput.files.length) uploadEditorFiles(edFileInput.files, 3);
+    edFileInput.value = '';
+  });
+}
 
-// ── Upload Files ──
-async function uploadEditorFiles(fileList) {
-  // Convert FileList to Array immediately (FileList gets invalidated when input is cleared)
+// ── Upload Files into Specific Part (1, 2, 3, or 4) ──
+async function uploadEditorFiles(fileList, partNum = 3) {
   const files = Array.from(fileList);
   const formData = new FormData();
   for (const f of files) formData.append('files', f);
 
-  toast('Uploading clips...', 'info');
+  toast(`Uploading to ${PART_META[partNum].name}...`, 'info');
 
   try {
     const res = await fetch(`${API}/editor/upload`, { method: 'POST', body: formData });
     if (!res.ok) { const err = await res.json(); throw new Error(err.error || 'Upload failed'); }
     const data = await res.json();
 
-    // Create object URLs for local preview
     let fileIdx = 0;
     for (const clip of data.clips) {
-      if (fileIdx < files.length) {
-        clip.objectUrl = URL.createObjectURL(files[fileIdx]);
-      } else {
-        clip.objectUrl = '';
-      }
+      clip.objectUrl = fileIdx < files.length ? URL.createObjectURL(files[fileIdx]) : '';
+      clip.part = partNum;
       clip.trim_start = 0;
       clip.trim_end = clip.duration;
       clip.cut_from = 0;
@@ -867,22 +928,262 @@ async function uploadEditorFiles(fileList) {
       clip.crop = 'none';
       clip.rotate = 0;
       clip.volume = 100;
-      editorState.clips.push(clip);
+      editorState.parts[partNum].push(clip);
       fileIdx++;
     }
 
+    syncOrderedClips();
     renderEditorClips();
-    toast(`${data.clips.length} clip(s) added!`, 'success');
+    toast(`${data.clips.length} clip(s) added to ${PART_META[partNum].name}!`, 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
 }
 
-// ── Render Clip Cards ──
+// ── Render All 4 Part Lists + Unified Timeline ──
+let selectedClipId = null;
 let selectedClipIdx = -1;
 let playAllMode = false;
 
+function updatePreviewOverlayBadges() {
+  const clip = editorState.clips[selectedClipIdx];
+  if (!edLiveInThisVideoTag || !edLiveVlogTag) return;
+  if (!clip) {
+    edLiveInThisVideoTag.style.display = 'none';
+    edLiveVlogTag.style.display = 'none';
+    return;
+  }
+  edLiveInThisVideoTag.style.display = clip.part === 1 ? 'block' : 'none';
+  const showVlog = clip.part === 3 && Boolean(editorState.vlogNumber);
+  edLiveVlogTag.style.display = showVlog ? 'block' : 'none';
+  if (showVlog) edLiveVlogTag.textContent = `VLOG #${editorState.vlogNumber}`;
+}
+
+function renderPartLists() {
+  [1, 2, 3, 4].forEach(partNum => {
+    const listEl = $(`#part${partNum}ClipsList`);
+    const countEl = $(`#part${partNum}Count`);
+    const partClips = editorState.parts[partNum];
+    if (countEl) countEl.textContent = `${partClips.length} clip${partClips.length !== 1 ? 's' : ''}`;
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    partClips.forEach((clip, localIdx) => {
+      const globalIdx = editorState.clips.indexOf(clip);
+      const item = document.createElement('div');
+      item.className = 'ed-part-clip-item' + (clip.id === selectedClipId ? ' selected' : '');
+
+      const trimmedDur = Math.max(0, (clip.trim_end || clip.duration) - (clip.trim_start || 0));
+      const rangeInfo = (clip.trim_start > 0 || clip.trim_end < clip.duration)
+        ? `${formatTime(clip.trim_start)} → ${formatTime(clip.trim_end)} (${trimmedDur.toFixed(1)}s)`
+        : `${formatTime(clip.duration)} (${clip.duration}s)`;
+
+      item.innerHTML = `
+        <div class="ed-part-clip-top">
+          <video class="ed-part-clip-thumb" src="${clip.objectUrl || ''}" muted preload="metadata"></video>
+          <div class="ed-part-clip-meta">
+            <div class="ed-part-clip-name" title="${clip.original_name}">${localIdx + 1}. ${clip.original_name}</div>
+            <div class="ed-part-clip-dur" data-dur-label>${rangeInfo}</div>
+          </div>
+          <div class="ed-part-clip-actions">
+            <button type="button" class="ed-mini-btn" data-act="up" title="Move up" ${localIdx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="ed-mini-btn" data-act="down" title="Move down" ${localIdx === partClips.length - 1 ? 'disabled' : ''}>↓</button>
+            <button type="button" class="ed-mini-btn" data-act="play" title="Preview">▶</button>
+            <button type="button" class="ed-mini-btn" data-act="edit" title="More edits">✏️</button>
+            <button type="button" class="ed-mini-btn danger" data-act="remove" title="Remove">✕</button>
+          </div>
+        </div>
+        ${partNum === 3 && clip.type !== 'greenscreen' ? `
+        <div class="ed-dual-trim">
+          <div class="ed-dual-trim-row">
+            <div class="ed-dual-trim-field">
+              <label>✂️ Start:</label>
+              <input type="text" data-trim="start-text" value="${formatTime(clip.trim_start)}" title="Start time (m:ss)">
+              <button type="button" class="ed-mini-btn" data-trim="set-start" title="Set start to current preview player time">⏱ Set</button>
+            </div>
+            <div class="ed-dual-trim-field">
+              <label>✂️ End:</label>
+              <input type="text" data-trim="end-text" value="${formatTime(clip.trim_end)}" title="End time (m:ss)">
+              <button type="button" class="ed-mini-btn" data-trim="set-end" title="Set end to current preview player time">⏱ Set</button>
+            </div>
+          </div>
+          <div class="ed-dual-trim-sliders">
+            <div class="ed-dual-trim-slider-wrap">
+              <span>Trim Left (Start)</span>
+              <input type="range" data-trim="start-range" min="0" max="${Math.max(0.5, clip.duration - 0.5)}" step="0.1" value="${clip.trim_start}">
+            </div>
+            <div class="ed-dual-trim-slider-wrap">
+              <span>Trim Right (End)</span>
+              <input type="range" data-trim="end-range" min="0.5" max="${clip.duration}" step="0.1" value="${clip.trim_end}">
+            </div>
+          </div>
+        </div>` : ''}
+      `;
+
+      const selectAndPreview = (openEditor = false, autoPlay = false) => {
+        playAllMode = false;
+        selectedClipId = clip.id;
+        selectedClipIdx = editorState.clips.indexOf(clip);
+        renderEditorClips();
+        showClipPreview(clip, selectedClipIdx, autoPlay);
+        if (openEditor) showClipEditor(clip, selectedClipIdx);
+      };
+
+      item.querySelector('.ed-part-clip-thumb').addEventListener('click', () => selectAndPreview(false, true));
+      item.querySelector('.ed-part-clip-meta').addEventListener('click', () => selectAndPreview(true, false));
+
+      item.querySelector('[data-act="play"]').addEventListener('click', () => {
+        selectAndPreview(false, true);
+        edClipsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+
+      item.querySelector('[data-act="edit"]').addEventListener('click', () => {
+        selectAndPreview(true, false);
+        const ce = document.getElementById('edClipEditor');
+        if (ce) ce.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+
+      item.querySelector('[data-act="up"]').addEventListener('click', () => {
+        if (localIdx > 0) {
+          const arr = editorState.parts[partNum];
+          [arr[localIdx - 1], arr[localIdx]] = [arr[localIdx], arr[localIdx - 1]];
+          syncOrderedClips();
+          selectedClipIdx = editorState.clips.findIndex(c => c.id === selectedClipId);
+          renderEditorClips();
+        }
+      });
+
+      item.querySelector('[data-act="down"]').addEventListener('click', () => {
+        const arr = editorState.parts[partNum];
+        if (localIdx < arr.length - 1) {
+          [arr[localIdx], arr[localIdx + 1]] = [arr[localIdx + 1], arr[localIdx]];
+          syncOrderedClips();
+          selectedClipIdx = editorState.clips.findIndex(c => c.id === selectedClipId);
+          renderEditorClips();
+        }
+      });
+
+      item.querySelector('[data-act="remove"]').addEventListener('click', () => {
+        editorState.parts[partNum].splice(localIdx, 1);
+        syncOrderedClips();
+        if (clip.id === selectedClipId) {
+          selectedClipId = editorState.clips[0] ? editorState.clips[0].id : null;
+          selectedClipIdx = selectedClipId ? 0 : -1;
+        } else {
+          selectedClipIdx = editorState.clips.findIndex(c => c.id === selectedClipId);
+        }
+        renderEditorClips();
+        if (selectedClipIdx >= 0) {
+          showClipPreview(editorState.clips[selectedClipIdx], selectedClipIdx);
+        } else {
+          hideClipEditor();
+        }
+        toast('Clip removed', 'info');
+      });
+
+      // Part 3: Dual-side trim handlers (Trim Start & Trim End from both sides)
+      if (partNum === 3 && clip.type !== 'greenscreen') {
+        const startText  = item.querySelector('[data-trim="start-text"]');
+        const endText    = item.querySelector('[data-trim="end-text"]');
+        const startRange = item.querySelector('[data-trim="start-range"]');
+        const endRange   = item.querySelector('[data-trim="end-range"]');
+        const setStartBtn = item.querySelector('[data-trim="set-start"]');
+        const setEndBtn   = item.querySelector('[data-trim="set-end"]');
+        const durLabel    = item.querySelector('[data-dur-label]');
+
+        const syncTrimUI = (seekTo = null) => {
+          clip.trim_start = Math.max(0, Math.min(clip.trim_start, clip.duration - 0.5));
+          clip.trim_end   = Math.max(clip.trim_start + 0.5, Math.min(clip.trim_end, clip.duration));
+          clip.trim_start = Math.round(clip.trim_start * 10) / 10;
+          clip.trim_end   = Math.round(clip.trim_end * 10) / 10;
+          startText.value  = formatTime(clip.trim_start);
+          endText.value    = formatTime(clip.trim_end);
+          startRange.value = clip.trim_start;
+          endRange.value   = clip.trim_end;
+          const d = Math.max(0, clip.trim_end - clip.trim_start);
+          durLabel.textContent = `${formatTime(clip.trim_start)} → ${formatTime(clip.trim_end)} (${d.toFixed(1)}s)`;
+
+          if (seekTo !== null) {
+            const player = document.getElementById('edPreviewPlayer');
+            if (selectedClipId !== clip.id) {
+              selectedClipId = clip.id;
+              selectedClipIdx = editorState.clips.indexOf(clip);
+              showClipPreview(clip, selectedClipIdx, false);
+            }
+            if (player && player.readyState >= 1) {
+              player.currentTime = seekTo;
+            }
+          }
+        };
+
+        startRange.addEventListener('input', () => {
+          clip.trim_start = parseFloat(startRange.value);
+          if (clip.trim_start >= clip.trim_end - 0.5) clip.trim_end = Math.min(clip.duration, clip.trim_start + 0.5);
+          syncTrimUI(clip.trim_start);
+        });
+
+        endRange.addEventListener('input', () => {
+          clip.trim_end = parseFloat(endRange.value);
+          if (clip.trim_end <= clip.trim_start + 0.5) clip.trim_start = Math.max(0, clip.trim_end - 0.5);
+          syncTrimUI(clip.trim_end);
+        });
+
+        startText.addEventListener('change', () => {
+          const parsed = parseTimeInput(startText.value);
+          if (!isNaN(parsed)) {
+            clip.trim_start = parsed;
+            syncTrimUI(clip.trim_start);
+          } else {
+            startText.value = formatTime(clip.trim_start);
+          }
+        });
+
+        endText.addEventListener('change', () => {
+          const parsed = parseTimeInput(endText.value);
+          if (!isNaN(parsed)) {
+            clip.trim_end = parsed;
+            syncTrimUI(clip.trim_end);
+          } else {
+            endText.value = formatTime(clip.trim_end);
+          }
+        });
+
+        setStartBtn.addEventListener('click', () => {
+          const player = document.getElementById('edPreviewPlayer');
+          if (selectedClipId !== clip.id) {
+            selectAndPreview(false, false);
+            toast('Play/scrub this clip in preview first, then click ⏱ Set', 'info');
+            return;
+          }
+          if (player) {
+            clip.trim_start = player.currentTime;
+            syncTrimUI();
+            toast(`Trim start set to ${formatTime(clip.trim_start)}`, 'success');
+          }
+        });
+
+        setEndBtn.addEventListener('click', () => {
+          const player = document.getElementById('edPreviewPlayer');
+          if (selectedClipId !== clip.id) {
+            selectAndPreview(false, false);
+            toast('Play/scrub this clip in preview first, then click ⏱ Set', 'info');
+            return;
+          }
+          if (player) {
+            clip.trim_end = player.currentTime;
+            syncTrimUI();
+            toast(`Trim end set to ${formatTime(clip.trim_end)}`, 'success');
+          }
+        });
+      }
+
+      listEl.appendChild(item);
+    });
+  });
+}
+
 function renderEditorClips() {
+  syncOrderedClips();
   const clips = editorState.clips;
   edClipCount.textContent = `${clips.length} clip${clips.length !== 1 ? 's' : ''}`;
   mergeBtn.disabled = clips.length === 0;
@@ -892,26 +1193,36 @@ function renderEditorClips() {
   } else {
     edClipsSection.classList.remove('active');
     selectedClipIdx = -1;
+    selectedClipId = null;
   }
 
-  // Auto-select first clip and start preview when clips are first added
-  if (clips.length > 0 && selectedClipIdx === -1) {
-    selectedClipIdx = 0;
-    showClipPreview(clips[0], 0);
+  // Keep selectedClipIdx synced with selectedClipId
+  if (clips.length > 0) {
+    const found = selectedClipId ? clips.findIndex(c => c.id === selectedClipId) : -1;
+    if (found >= 0) {
+      selectedClipIdx = found;
+    } else {
+      selectedClipIdx = 0;
+      selectedClipId = clips[0].id;
+      showClipPreview(clips[0], 0);
+    }
   }
 
-  // Render Timeline
+  renderPartLists();
+  updatePreviewOverlayBadges();
+
+  // Render Unified Ordered Timeline (Part 1 → Part 2 → Part 3 → Part 4)
   const timeline = document.getElementById('edTimeline');
   timeline.innerHTML = '';
 
   clips.forEach((clip, i) => {
+    const meta = PART_META[clip.part] || PART_META[3];
     const thumb = document.createElement('div');
-    thumb.className = 'ed-tl-clip' + (i === selectedClipIdx ? ' selected' : '');
-    thumb.draggable = true;
+    thumb.className = 'ed-tl-clip' + (i === selectedClipIdx ? ' selected' : '') + (clip.type === 'greenscreen' ? ' gs-clip' : '');
 
     thumb.innerHTML = `
-      <video src="${clip.objectUrl}" muted preload="metadata"></video>
-      <span class="tl-index">${i + 1}</span>
+      ${clip.type === 'greenscreen' ? '🟩' : `<video src="${clip.objectUrl}" muted preload="metadata"></video>`}
+      <span class="tl-part-pill ${meta.cls}">${meta.short}</span>
       <span class="tl-label">${clip.original_name}</span>
       ${clip.overlay ? '<span class="tl-overlay-badge">OVR</span>' : ''}
       <button class="tl-remove">✕</button>
@@ -922,6 +1233,7 @@ function renderEditorClips() {
       if (e.target.classList.contains('tl-remove')) return;
       playAllMode = false;
       selectedClipIdx = i;
+      selectedClipId = clip.id;
       renderEditorClips();
       showClipPreview(clip, i);
       showClipEditor(clip, i);
@@ -930,9 +1242,16 @@ function renderEditorClips() {
     // Remove button
     thumb.querySelector('.tl-remove').addEventListener('click', (e) => {
       e.stopPropagation();
-      editorState.clips.splice(i, 1);
-      if (selectedClipIdx >= editorState.clips.length) selectedClipIdx = Math.max(0, editorState.clips.length - 1);
-      if (editorState.clips.length === 0) selectedClipIdx = -1;
+      const pArr = editorState.parts[clip.part];
+      const lIdx = pArr.indexOf(clip);
+      if (lIdx >= 0) pArr.splice(lIdx, 1);
+      syncOrderedClips();
+      if (selectedClipId === clip.id) {
+        selectedClipId = editorState.clips[0] ? editorState.clips[0].id : null;
+        selectedClipIdx = selectedClipId ? 0 : -1;
+      } else {
+        selectedClipIdx = editorState.clips.findIndex(c => c.id === selectedClipId);
+      }
       renderEditorClips();
       if (editorState.clips.length > 0 && selectedClipIdx >= 0) {
         showClipPreview(editorState.clips[selectedClipIdx], selectedClipIdx);
@@ -943,87 +1262,89 @@ function renderEditorClips() {
       toast('Clip removed', 'info');
     });
 
-    // Drag to reorder
-    thumb.addEventListener('dragstart', (e) => {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', i.toString());
-      thumb.style.opacity = '0.4';
-    });
-    thumb.addEventListener('dragend', () => { thumb.style.opacity = '1'; });
-    thumb.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      thumb.style.borderColor = 'var(--primary)';
-    });
-    thumb.addEventListener('dragleave', () => {
-      thumb.style.borderColor = i === selectedClipIdx ? 'var(--accent)' : 'transparent';
-    });
-    thumb.addEventListener('drop', (e) => {
-      e.preventDefault();
-      const from = parseInt(e.dataTransfer.getData('text/plain'));
-      if (from !== i) {
-        const [moved] = editorState.clips.splice(from, 1);
-        editorState.clips.splice(i, 0, moved);
-        selectedClipIdx = i;
-        renderEditorClips();
-      }
-    });
-
     timeline.appendChild(thumb);
   });
 }
 
-// ── Sequential Playback ──
-function showClipPreview(clip, idx) {
+// ── Sequential Playback (Respects Trim Start & Trim End + Live Glass Overlays) ──
+function showClipPreview(clip, idx, autoPlay = false) {
   const player = document.getElementById('edPreviewPlayer');
   const empty = document.getElementById('edPreviewEmpty');
   const nowPlaying = document.getElementById('edNowPlaying');
 
+  if (!clip || clip.type === 'greenscreen') {
+    updatePreviewOverlayBadges();
+    return;
+  }
+
+  const meta = PART_META[clip.part] || PART_META[3];
   player.src = clip.objectUrl;
   player.classList.add('active');
   empty.classList.add('hidden');
   player.load();
 
-  nowPlaying.textContent = `${idx + 1}/${editorState.clips.length} · ${clip.original_name}`;
+  player.onloadedmetadata = () => {
+    if (clip.trim_start > 0 && clip.trim_start < player.duration) {
+      player.currentTime = clip.trim_start;
+    }
+    if (autoPlay) player.play().catch(() => {});
+  };
 
-  // Highlight playing clip in timeline
+  nowPlaying.textContent = `[${meta.name}] ${idx + 1}/${editorState.clips.length} · ${clip.original_name}`;
+  updatePreviewOverlayBadges();
+
   document.querySelectorAll('.ed-tl-clip').forEach((el, i) => {
     el.classList.toggle('playing', i === idx);
   });
 }
 
-// Play All — sequential playback through all clips
+// Play All — sequential playback through all 4 parts
 const edPlayAllBtn = document.getElementById('edPlayAllBtn');
 if (edPlayAllBtn) {
   edPlayAllBtn.addEventListener('click', () => {
-    if (editorState.clips.length === 0) { toast('No clips to play', 'error'); return; }
+    syncOrderedClips();
+    if (editorState.clips.length === 0) { toast('Add videos to Parts 1–4 first', 'error'); return; }
     playAllMode = true;
     selectedClipIdx = 0;
+    selectedClipId = editorState.clips[0].id;
     renderEditorClips();
-    showClipPreview(editorState.clips[0], 0);
-
-    const player = document.getElementById('edPreviewPlayer');
-    if (player) player.play();
+    showClipPreview(editorState.clips[0], 0, true);
   });
 }
 
-// Auto-advance to next clip when current finishes
+// Advance to next clip at trim_end or ended
 const edPreviewPlayer = document.getElementById('edPreviewPlayer');
+function advanceToNextClip() {
+  const next = selectedClipIdx + 1;
+  if (next < editorState.clips.length) {
+    selectedClipIdx = next;
+    selectedClipId = editorState.clips[next].id;
+    renderEditorClips();
+    showClipPreview(editorState.clips[next], next, true);
+  } else {
+    playAllMode = false;
+    const nowPlaying = document.getElementById('edNowPlaying');
+    if (nowPlaying) nowPlaying.textContent = '✅ Finished all 4 parts';
+    document.querySelectorAll('.ed-tl-clip').forEach(el => el.classList.remove('playing'));
+  }
+}
+
 if (edPreviewPlayer) {
+  edPreviewPlayer.addEventListener('timeupdate', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip || !clip.trim_end || clip.trim_end >= clip.duration - 0.05) return;
+    if (edPreviewPlayer.currentTime >= clip.trim_end) {
+      if (playAllMode) {
+        advanceToNextClip();
+      } else {
+        edPreviewPlayer.pause();
+      }
+    }
+  });
+
   edPreviewPlayer.addEventListener('ended', () => {
     if (!playAllMode) return;
-    const next = selectedClipIdx + 1;
-    if (next < editorState.clips.length) {
-      selectedClipIdx = next;
-      renderEditorClips();
-      showClipPreview(editorState.clips[next], next);
-      const player = document.getElementById('edPreviewPlayer');
-      if (player) player.play();
-    } else {
-      playAllMode = false;
-      const nowPlaying = document.getElementById('edNowPlaying');
-      if (nowPlaying) nowPlaying.textContent = '✅ Finished';
-      document.querySelectorAll('.ed-tl-clip').forEach(el => el.classList.remove('playing'));
-    }
+    advanceToNextClip();
   });
 }
 
@@ -1036,14 +1357,15 @@ function showClipEditor(clip, idx) {
   const body = document.getElementById('edEditorBody');
   editor.style.display = 'block';
 
-  title.textContent = `✏️ ${clip.original_name} · ${clip.duration}s`;
+  const meta = PART_META[clip.part] || PART_META[3];
+  title.textContent = `✏️ [${meta.name}] ${clip.original_name} · ${formatTime(clip.duration)}`;
   body.innerHTML = `
     <div class="clip-row">
-      <div class="clip-field"><label>✂️ Trim Start (s)</label>
-        <input type="number" class="ce-input" data-key="trim_start" value="${clip.trim_start}" step="0.1" min="0" max="${clip.duration}">
+      <div class="clip-field"><label>✂️ Trim Start (m:ss)</label>
+        <input type="text" class="ce-input" data-key="trim_start" value="${formatTime(clip.trim_start)}" placeholder="0:00">
       </div>
-      <div class="clip-field"><label>✂️ Trim End (s)</label>
-        <input type="number" class="ce-input" data-key="trim_end" value="${clip.trim_end}" step="0.1" min="0" max="${clip.duration}">
+      <div class="clip-field"><label>✂️ Trim End (m:ss)</label>
+        <input type="text" class="ce-input" data-key="trim_end" value="${formatTime(clip.trim_end)}" placeholder="${formatTime(clip.duration)}">
       </div>
       <div class="clip-field"><label>🔪 Cut From (s)</label>
         <input type="number" class="ce-input" data-key="cut_from" value="${clip.cut_from}" step="0.1" min="0" max="${clip.duration}">
@@ -1108,14 +1430,23 @@ function showClipEditor(clip, idx) {
       if (key === 'volume') {
         clip[key] = parseInt(inp.value);
         document.getElementById('ceVolLabel').textContent = `${clip.volume}%`;
+      } else if (key === 'trim_start' || key === 'trim_end') {
+        const parsed = parseTimeInput(inp.value);
+        if (!isNaN(parsed)) {
+          clip[key] = Math.max(0, Math.min(clip.duration, parsed));
+          if (clip.trim_end <= clip.trim_start + 0.5) {
+            clip.trim_end = Math.min(clip.duration, clip.trim_start + 0.5);
+          }
+          renderPartLists();
+        }
       } else if (inp.tagName === 'SELECT') {
         clip[key] = inp.value;
       } else {
         clip[key] = parseFloat(inp.value);
       }
     };
-    inp.addEventListener('input', handler);
     inp.addEventListener('change', handler);
+    if (inp.dataset.key === 'volume') inp.addEventListener('input', handler);
   });
 
   // Overlay add
@@ -1184,6 +1515,8 @@ function hideClipEditor() {
   player.classList.remove('active');
   document.getElementById('edPreviewEmpty').classList.remove('hidden');
   selectedClipIdx = -1;
+  selectedClipId = null;
+  updatePreviewOverlayBadges();
 }
 
 // Close editor button
@@ -1191,16 +1524,17 @@ const edEditorClose = document.getElementById('edEditorClose');
 if (edEditorClose) {
   edEditorClose.addEventListener('click', () => {
     hideClipEditor();
-    selectedClipIdx = -1;
     renderEditorClips();
   });
 }
 
-// Add more clips button
+// Add more clips button -> adds to Part 3 (Main Videos)
 const addMoreClipsBtn = document.getElementById('addMoreClipsBtn');
 if (addMoreClipsBtn) {
   addMoreClipsBtn.addEventListener('click', () => {
-    edFileInput.click();
+    const p3 = $('#part3FileInput');
+    if (p3) p3.click();
+    else if (edFileInput) edFileInput.click();
   });
 }
 
@@ -1208,6 +1542,7 @@ function createGreenScreenClip() {
   return {
     type: 'greenscreen',
     id: 'gs_' + Date.now(),
+    part: 3,
     duration: 3,
     color: '#00FF00',
     original_name: 'Green Screen'
@@ -1230,9 +1565,10 @@ if (typeof noiseStrength !== 'undefined' && noiseStrength) {
 const addGreenScreenBtn = document.getElementById('addGreenScreenBtn');
 if (addGreenScreenBtn) {
   addGreenScreenBtn.addEventListener('click', () => {
-    editorState.clips.push(createGreenScreenClip());
+    editorState.parts[3].push(createGreenScreenClip());
+    syncOrderedClips();
     renderEditorClips();
-    toast('🟩 Green screen clip added — drag to reorder', 'success');
+    toast('🟩 Green screen clip added to Part 3', 'success');
   });
 }
 
@@ -1240,7 +1576,8 @@ if (addGreenScreenBtn) {
 const removeSilenceBtn = document.getElementById('removeSilenceBtn');
 if (removeSilenceBtn) {
   removeSilenceBtn.addEventListener('click', async () => {
-  const videoClips = editorState.clips;
+  syncOrderedClips();
+  const videoClips = editorState.clips.filter(c => c.type !== 'greenscreen');
   if (videoClips.length === 0) {
     toast('Upload video clips first', 'error');
     return;
@@ -1270,13 +1607,11 @@ if (removeSilenceBtn) {
       const data = await res.json();
 
       if (data.silence_removed > 0.5 && data.speaking_segments.length > 0) {
-        // Set trim to first speaking segment start and last speaking segment end
         const firstSpeak = data.speaking_segments[0];
         const lastSpeak = data.speaking_segments[data.speaking_segments.length - 1];
         clip.trim_start = firstSpeak.start;
         clip.trim_end = lastSpeak.end;
 
-        // If there's a gap in the middle, use cut to remove the largest silent gap
         if (data.speaking_segments.length > 1) {
           let biggestGap = 0;
           let gapStart = 0, gapEnd = 0;
@@ -1304,7 +1639,7 @@ if (removeSilenceBtn) {
 
   renderEditorClips();
   btn.disabled = false;
-  btn.textContent = '🤫 AI Remove Silence';
+  btn.textContent = '🤫 Remove Silence';
 
   if (clipsProcessed > 0) {
     toast(`✅ Removed ${totalRemoved.toFixed(1)}s of silence from ${clipsProcessed} clip(s)`, 'success');
@@ -1314,27 +1649,30 @@ if (removeSilenceBtn) {
 });
 }
 
-// ── Merge & Export ──
+// ── Merge & Export (Strict Order: Part 1 → Part 2 → Part 3 → Part 4) ──
 mergeBtn.addEventListener('click', async () => {
-  if (editorState.clips.length === 0) { toast('Add clips first', 'error'); return; }
+  syncOrderedClips();
+  const exportClips = editorState.clips.filter(c => c.type !== 'greenscreen');
+  if (exportClips.length === 0) { toast('Add video clips to Parts 1–4 first', 'error'); return; }
 
   mergeBtn.disabled = true;
   mergeProgSection.classList.add('active');
   edResultSection.classList.remove('active');
-  setProgress(mergeProgFill, mergeProgLabel, mergeProgPct, 'Starting merge...', 0);
+  setProgress(mergeProgFill, mergeProgLabel, mergeProgPct, 'Starting 4-part export...', 0);
 
   try {
     const payload = {
-      clips: editorState.clips.map(c => {
+      clips: exportClips.map(c => {
         const clipData = {
           filename: c.filename,
-          trim_start: c.trim_start,
-          trim_end: c.trim_end,
-          cut_from: c.cut_from,
-          cut_to: c.cut_to,
-          crop: c.crop,
-          rotate: c.rotate,
-          volume: c.volume
+          part: c.part || 3,
+          trim_start: c.trim_start || 0,
+          trim_end: c.trim_end || c.duration || 0,
+          cut_from: c.cut_from || 0,
+          cut_to: c.cut_to || 0,
+          crop: c.crop || 'none',
+          rotate: c.rotate || 0,
+          volume: c.volume !== undefined ? c.volume : 100
         };
         if (c.overlay) {
           clipData.overlay = {
@@ -1346,6 +1684,7 @@ mergeBtn.addEventListener('click', async () => {
         }
         return clipData;
       }),
+      vlog_number: editorState.vlogNumber || '',
       noise_reduction: noiseReduction.checked,
       noise_strength: parseInt(noiseStrength.value),
       output_resolution: $('#outputResolution').value,
