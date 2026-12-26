@@ -1062,16 +1062,31 @@ def editor_upload():
     return jsonify({"clips": clips})
 
 
+import threading
+
+_upload_locks = {}
+_upload_locks_guard = threading.Lock()
+
+
+def _get_upload_lock(upload_id):
+    with _upload_locks_guard:
+        if upload_id not in _upload_locks:
+            _upload_locks[upload_id] = threading.Lock()
+        return _upload_locks[upload_id]
+
+
 def _probe_editor_clip(filepath, clip_id, safe_name, original_name):
-    """Run ffprobe on an uploaded editor clip and return its metadata dict."""
+    """Run fast ffprobe on an uploaded editor clip and return its metadata dict."""
     duration = 0.0
     width = 0
     height = 0
     try:
         probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
+            ["ffprobe", "-v", "quiet",
+             "-probesize", "1M", "-analyzeduration", "1M",
+             "-print_format", "json",
              "-show_format", "-show_streams", str(filepath)],
-            capture_output=True, text=True, timeout=60
+            capture_output=True, text=True, timeout=30
         )
         info = json.loads(probe.stdout)
         duration = float(info.get("format", {}).get("duration", 0))
@@ -1097,7 +1112,7 @@ def _probe_editor_clip(filepath, clip_id, safe_name, original_name):
 @app.route("/api/editor/upload-chunk", methods=["POST"])
 @app.route(f"{URL_PREFIX}/api/editor/upload-chunk", methods=["POST"])
 def editor_upload_chunk():
-    """Chunked single-file upload endpoint (bypasses Cloudflare's 100MB single-request limit)."""
+    """Fast parallel-safe chunked upload endpoint (supports out-of-order parallel chunks & zero-copy single chunk)."""
     if "chunk" not in request.files:
         return jsonify({"error": "No chunk uploaded"}), 400
 
@@ -1114,31 +1129,53 @@ def editor_upload_chunk():
     if len(ext) > 10 or not re.match(r'^\.[a-zA-Z0-9]+$', ext):
         ext = ".mp4"
 
-    # Save each chunk separately so retries overwrite cleanly without corrupting the file
-    chunk_path = EDITOR_UPLOADS / f"{upload_id}.chunk.{chunk_index}"
-    chunk_file.save(str(chunk_path))
-
-    if chunk_index < total_chunks - 1:
-        return jsonify({
-            "done": False,
-            "upload_id": upload_id,
-            "chunk_index": chunk_index
-        })
-
-    # Final chunk received: assemble all chunks into final file
     safe_name = f"{upload_id}{ext}"
     final_path = EDITOR_UPLOADS / safe_name
-    try:
-        with open(final_path, "wb") as out_f:
-            for idx in range(total_chunks):
-                cp = EDITOR_UPLOADS / f"{upload_id}.chunk.{idx}"
-                if not cp.exists():
-                    return jsonify({"error": f"Missing chunk {idx + 1} of {total_chunks}"}), 400
-                with open(cp, "rb") as in_f:
-                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
-                cp.unlink(missing_ok=True)
-    except Exception as e:
-        return jsonify({"error": f"Failed assembling upload: {e}"}), 500
+
+    # Fast zero-copy path for single-chunk uploads
+    if total_chunks <= 1:
+        chunk_file.save(str(final_path))
+        clip = _probe_editor_clip(final_path, upload_id, safe_name, original_name)
+        return jsonify({"done": True, "clip": clip})
+
+    # Write chunk to temp path first, then atomic rename so readers never see partial chunk
+    tmp_chunk = EDITOR_UPLOADS / f"{upload_id}.chunk.{chunk_index}.tmp"
+    chunk_path = EDITOR_UPLOADS / f"{upload_id}.chunk.{chunk_index}"
+    chunk_file.save(str(tmp_chunk))
+    tmp_chunk.rename(chunk_path)
+
+    # Check under per-upload lock whether ALL chunks have arrived (works in any order!)
+    lock = _get_upload_lock(upload_id)
+    with lock:
+        if final_path.exists():
+            # Already assembled by another concurrent chunk request
+            clip = _probe_editor_clip(final_path, upload_id, safe_name, original_name)
+            return jsonify({"done": True, "clip": clip})
+
+        all_ready = all(
+            (EDITOR_UPLOADS / f"{upload_id}.chunk.{idx}").exists()
+            for idx in range(total_chunks)
+        )
+        if not all_ready:
+            return jsonify({
+                "done": False,
+                "upload_id": upload_id,
+                "chunk_index": chunk_index
+            })
+
+        # Assemble all chunks with 4MB buffer for maximum disk throughput
+        try:
+            with open(final_path, "wb") as out_f:
+                for idx in range(total_chunks):
+                    cp = EDITOR_UPLOADS / f"{upload_id}.chunk.{idx}"
+                    with open(cp, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f, length=4 * 1024 * 1024)
+                    cp.unlink(missing_ok=True)
+        except Exception as e:
+            return jsonify({"error": f"Failed assembling upload: {e}"}), 500
+        finally:
+            with _upload_locks_guard:
+                _upload_locks.pop(upload_id, None)
 
     clip = _probe_editor_clip(final_path, upload_id, safe_name, original_name)
     return jsonify({"done": True, "clip": clip})
@@ -1348,8 +1385,7 @@ def editor_merge():
     if not clips:
         return jsonify({"error": "No clips provided"}), 400
 
-    # Ensure strict Part 1 -> Part 2 -> Part 3 -> Part 4 order while preserving order within each part
-    clips = sorted(clips, key=lambda c: int(c.get("part", 3)))
+    # Preserve exact clip sequence chosen by the user (while keeping each clip's part tag)
 
     job_id = str(uuid.uuid4())[:8]
     editor_jobs[job_id] = {

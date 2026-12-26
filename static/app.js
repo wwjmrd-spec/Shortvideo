@@ -946,43 +946,65 @@ function sendUploadChunk(formData, onChunkProgress) {
   });
 }
 
-// Upload ONE video file in 20MB chunks (bypasses Cloudflare's 100MB limit for any file size)
+// Upload ONE video file with parallel chunking (10MB chunks x 3 parallel on Cloudflare, single-shot on localhost or <=45MB)
 async function uploadSingleVideoChunked(file, onProgress) {
-  const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB chunks
+  const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const CHUNK_SIZE = (isLocalHost || file.size <= 45 * 1024 * 1024)
+    ? Math.max(1, file.size)
+    : 10 * 1024 * 1024; // 10 MB parallel chunks over Cloudflare
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const uploadId = 'v' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
+  const loadedPerChunk = new Array(totalChunks).fill(0);
   let finalResp = null;
-  for (let idx = 0; idx < totalChunks; idx++) {
-    const start = idx * CHUNK_SIZE;
-    const end = Math.min(file.size, start + CHUNK_SIZE);
-    const blob = file.slice(start, end);
+  let nextChunkIdx = 0;
 
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const fd = new FormData();
-        fd.append('chunk', blob, file.name);
-        fd.append('upload_id', uploadId);
-        fd.append('filename', file.name);
-        fd.append('chunk_index', String(idx));
-        fd.append('total_chunks', String(totalChunks));
+  const emitProgress = () => {
+    const uploadedBytes = Math.min(file.size, loadedPerChunk.reduce((a, b) => a + b, 0));
+    const pct = Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100));
+    const processing = uploadedBytes >= file.size;
+    onProgress(pct, uploadedBytes, file.size, processing);
+  };
 
-        const resp = await sendUploadChunk(fd, (loaded) => {
-          const uploadedBytes = Math.min(file.size, start + loaded);
-          const pct = Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100));
-          onProgress(pct, uploadedBytes, file.size, idx === totalChunks - 1 && loaded >= blob.size);
-        });
-        finalResp = resp;
-        lastErr = null;
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (attempt < 2) await new Promise(r => setTimeout(r, 1500));
+  async function chunkWorker() {
+    while (nextChunkIdx < totalChunks) {
+      const idx = nextChunkIdx++;
+      const start = idx * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const blob = file.slice(start, end);
+
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const fd = new FormData();
+          fd.append('chunk', blob, file.name);
+          fd.append('upload_id', uploadId);
+          fd.append('filename', file.name);
+          fd.append('chunk_index', String(idx));
+          fd.append('total_chunks', String(totalChunks));
+
+          const resp = await sendUploadChunk(fd, (loaded) => {
+            loadedPerChunk[idx] = Math.min(blob.size, loaded);
+            emitProgress();
+          });
+          loadedPerChunk[idx] = blob.size;
+          emitProgress();
+          if (resp && resp.done) finalResp = resp;
+          lastErr = null;
+          break;
+        } catch (err) {
+          loadedPerChunk[idx] = 0;
+          lastErr = err;
+          if (attempt < 2) await new Promise(r => setTimeout(r, 1200));
+        }
       }
+      if (lastErr) throw lastErr;
     }
-    if (lastErr) throw lastErr;
   }
+
+  // Upload up to 3 chunks in parallel per file for maximum speed
+  const CHUNK_WORKERS = Math.min(3, totalChunks);
+  await Promise.all(Array.from({ length: CHUNK_WORKERS }, () => chunkWorker()));
 
   if (!finalResp || !finalResp.done || !finalResp.clip) {
     throw new Error('Server did not return clip metadata');
@@ -990,7 +1012,7 @@ async function uploadSingleVideoChunked(file, onProgress) {
   return finalResp.clip;
 }
 
-// ── Upload Files into Specific Part (1, 2, 3, or 4) — Separate Live Progress Bar Per Video ──
+// ── Upload Files into Specific Part (1, 2, 3, or 4) — ALL Videos Start at the EXACT Same Time ──
 async function uploadEditorFiles(fileList, partNum = 3) {
   const files = Array.from(fileList);
   if (!files.length) return;
@@ -1004,8 +1026,8 @@ async function uploadEditorFiles(fileList, partNum = 3) {
     row.className = 'ed-upload-item';
     row.innerHTML = `
       <div class="ed-upload-top">
-        <span class="ed-upload-name" title="${file.name}">⏳ ${file.name} (${formatMB(file.size)})</span>
-        <span class="ed-upload-status">Queued · 0%</span>
+        <span class="ed-upload-name" title="${file.name}">⬆️ ${file.name} (${formatMB(file.size)})</span>
+        <span class="ed-upload-status">0%</span>
       </div>
       <div class="ed-upload-bar"><div class="ed-upload-bar-fill"></div></div>
     `;
@@ -1019,61 +1041,50 @@ async function uploadEditorFiles(fileList, partNum = 3) {
     };
   });
 
-  // Upload up to 2 videos concurrently so every video shows live progress smoothly
-  const CONCURRENCY = 2;
-  let nextIdx = 0;
+  // Start ALL selected videos simultaneously (no waiting in queue!)
+  await Promise.all(tasks.map(async (task) => {
+    const { file, row, nameEl, statusEl, fillEl } = task;
+    try {
+      const clip = await uploadSingleVideoChunked(file, (pct, uploadedBytes, totalBytes, processing) => {
+        fillEl.style.width = `${pct}%`;
+        if (processing) {
+          statusEl.textContent = `⚙️ Processing... 99%`;
+        } else {
+          statusEl.textContent = `${pct}% · ${formatMB(uploadedBytes)} / ${formatMB(totalBytes)}`;
+        }
+      });
 
-  async function worker() {
-    while (nextIdx < tasks.length) {
-      const task = tasks[nextIdx++];
-      const { file, row, nameEl, statusEl, fillEl } = task;
-      nameEl.textContent = `⬆️ ${file.name} (${formatMB(file.size)})`;
-      statusEl.textContent = '0%';
+      clip.objectUrl = URL.createObjectURL(file);
+      clip.part = partNum;
+      clip.trim_start = 0;
+      clip.trim_end = clip.duration;
+      clip.cut_from = 0;
+      clip.cut_to = 0;
+      clip.crop = 'none';
+      clip.rotate = 0;
+      clip.volume = 100;
 
-      try {
-        const clip = await uploadSingleVideoChunked(file, (pct, uploadedBytes, totalBytes, processing) => {
-          fillEl.style.width = `${pct}%`;
-          if (processing) {
-            statusEl.textContent = `⚙️ Processing... 99%`;
-          } else {
-            statusEl.textContent = `${pct}% · ${formatMB(uploadedBytes)} / ${formatMB(totalBytes)}`;
-          }
-        });
+      editorState.parts[partNum].push(clip);
+      syncOrderedClips();
+      renderEditorClips();
 
-        clip.objectUrl = URL.createObjectURL(file);
-        clip.part = partNum;
-        clip.trim_start = 0;
-        clip.trim_end = clip.duration;
-        clip.cut_from = 0;
-        clip.cut_to = 0;
-        clip.crop = 'none';
-        clip.rotate = 0;
-        clip.volume = 100;
+      row.classList.add('done');
+      nameEl.textContent = `✅ ${file.name}`;
+      statusEl.textContent = '100% · Imported';
+      fillEl.style.width = '100%';
+      successCount++;
 
-        editorState.parts[partNum].push(clip);
-        syncOrderedClips();
-        renderEditorClips();
-
-        row.classList.add('done');
-        nameEl.textContent = `✅ ${file.name}`;
-        statusEl.textContent = '100% · Imported';
-        fillEl.style.width = '100%';
-        successCount++;
-
-        setTimeout(() => {
-          row.remove();
-        }, 2500);
-      } catch (err) {
-        row.classList.add('error');
-        nameEl.textContent = `❌ ${file.name}`;
-        statusEl.textContent = err.message || 'Upload failed';
-        fillEl.style.width = '100%';
-        toast(`Failed importing ${file.name}: ${err.message}`, 'error');
-      }
+      setTimeout(() => {
+        row.remove();
+      }, 2500);
+    } catch (err) {
+      row.classList.add('error');
+      nameEl.textContent = `❌ ${file.name}`;
+      statusEl.textContent = err.message || 'Upload failed';
+      fillEl.style.width = '100%';
+      toast(`Failed importing ${file.name}: ${err.message}`, 'error');
     }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker()));
+  }));
 
   if (successCount > 0) {
     toast(`✅ Imported ${successCount}/${files.length} video(s) into ${PART_META[partNum].name}`, 'success');
@@ -1099,6 +1110,30 @@ function updatePreviewOverlayBadges() {
   if (showVlog) edLiveVlogTag.textContent = `VLOG #${editorState.vlogNumber}`;
 }
 
+let draggedClipRef = null; // { clipId, fromPart, fromIdx }
+
+function moveClipInParts(clipId, targetPart, targetIndex = null) {
+  let foundClip = null;
+  for (const p of [1, 2, 3, 4]) {
+    const idx = editorState.parts[p].findIndex(c => c.id === clipId);
+    if (idx >= 0) {
+      [foundClip] = editorState.parts[p].splice(idx, 1);
+      break;
+    }
+  }
+  if (!foundClip) return;
+  foundClip.part = targetPart;
+  const dest = editorState.parts[targetPart];
+  if (targetIndex === null || targetIndex < 0 || targetIndex > dest.length) {
+    dest.push(foundClip);
+  } else {
+    dest.splice(targetIndex, 0, foundClip);
+  }
+  syncOrderedClips();
+  selectedClipIdx = editorState.clips.findIndex(c => c.id === selectedClipId);
+  renderEditorClips();
+}
+
 function renderPartLists() {
   [1, 2, 3, 4].forEach(partNum => {
     const listEl = $(`#part${partNum}ClipsList`);
@@ -1107,11 +1142,27 @@ function renderPartLists() {
     if (countEl) countEl.textContent = `${partClips.length} clip${partClips.length !== 1 ? 's' : ''}`;
     if (!listEl) return;
 
+    // Allow dropping a dragged clip onto an empty or non-empty part list
+    listEl.ondragover = (e) => {
+      if (draggedClipRef) {
+        e.preventDefault();
+        listEl.classList.add('drag-target');
+      }
+    };
+    listEl.ondragleave = () => listEl.classList.remove('drag-target');
+    listEl.ondrop = (e) => {
+      listEl.classList.remove('drag-target');
+      if (!draggedClipRef) return;
+      e.preventDefault();
+      moveClipInParts(draggedClipRef.clipId, partNum, null);
+      draggedClipRef = null;
+    };
+
     listEl.innerHTML = '';
     partClips.forEach((clip, localIdx) => {
-      const globalIdx = editorState.clips.indexOf(clip);
       const item = document.createElement('div');
       item.className = 'ed-part-clip-item' + (clip.id === selectedClipId ? ' selected' : '');
+      item.draggable = true;
 
       const trimmedDur = Math.max(0, (clip.trim_end || clip.duration) - (clip.trim_start || 0));
       const rangeInfo = (clip.trim_start > 0 || clip.trim_end < clip.duration)
@@ -1120,14 +1171,21 @@ function renderPartLists() {
 
       item.innerHTML = `
         <div class="ed-part-clip-top">
+          <span class="ed-drag-handle" title="Drag to change video sequence">⠿</span>
           <video class="ed-part-clip-thumb" src="${clip.objectUrl || ''}" muted preload="metadata"></video>
           <div class="ed-part-clip-meta">
             <div class="ed-part-clip-name" title="${clip.original_name}">${localIdx + 1}. ${clip.original_name}</div>
             <div class="ed-part-clip-dur" data-dur-label>${rangeInfo}</div>
           </div>
           <div class="ed-part-clip-actions">
-            <button type="button" class="ed-mini-btn" data-act="up" title="Move up" ${localIdx === 0 ? 'disabled' : ''}>↑</button>
-            <button type="button" class="ed-mini-btn" data-act="down" title="Move down" ${localIdx === partClips.length - 1 ? 'disabled' : ''}>↓</button>
+            <select class="ed-part-move-select" data-act="move-part" title="Move to another part">
+              <option value="1" ${partNum===1?'selected':''}>P1</option>
+              <option value="2" ${partNum===2?'selected':''}>P2</option>
+              <option value="3" ${partNum===3?'selected':''}>P3</option>
+              <option value="4" ${partNum===4?'selected':''}>P4</option>
+            </select>
+            <button type="button" class="ed-mini-btn" data-act="up" title="Move earlier" ${localIdx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="ed-mini-btn" data-act="down" title="Move later" ${localIdx === partClips.length - 1 ? 'disabled' : ''}>↓</button>
             <button type="button" class="ed-mini-btn" data-act="play" title="Preview">▶</button>
             <button type="button" class="ed-mini-btn" data-act="edit" title="More edits">✏️</button>
             <button type="button" class="ed-mini-btn danger" data-act="remove" title="Remove">✕</button>
@@ -1159,6 +1217,48 @@ function renderPartLists() {
           </div>
         </div>` : ''}
       `;
+
+      // Drag-and-drop sequence reordering (within same part or across parts)
+      item.addEventListener('dragstart', (e) => {
+        if (e.target && e.target.tagName === 'INPUT') { e.preventDefault(); return; }
+        draggedClipRef = { clipId: clip.id, fromPart: partNum, fromIdx: localIdx };
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', clip.id);
+        item.classList.add('dragging');
+      });
+      item.addEventListener('dragend', () => {
+        item.classList.remove('dragging');
+        document.querySelectorAll('.ed-part-clip-item.drag-over-item, .ed-part-clips.drag-target')
+          .forEach(el => el.classList.remove('drag-over-item', 'drag-target'));
+        draggedClipRef = null;
+      });
+      item.addEventListener('dragover', (e) => {
+        if (!draggedClipRef || draggedClipRef.clipId === clip.id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        item.classList.add('drag-over-item');
+      });
+      item.addEventListener('dragleave', () => item.classList.remove('drag-over-item'));
+      item.addEventListener('drop', (e) => {
+        item.classList.remove('drag-over-item');
+        if (!draggedClipRef || draggedClipRef.clipId === clip.id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        moveClipInParts(draggedClipRef.clipId, partNum, localIdx);
+        draggedClipRef = null;
+      });
+
+      // Move between Parts via dropdown
+      const partSel = item.querySelector('[data-act="move-part"]');
+      if (partSel) {
+        partSel.addEventListener('change', () => {
+          const newPart = parseInt(partSel.value, 10);
+          if (newPart !== partNum) {
+            moveClipInParts(clip.id, newPart, null);
+            toast(`Moved "${clip.original_name}" to ${PART_META[newPart].name}`, 'info');
+          }
+        });
+      }
 
       const selectAndPreview = (openEditor = false, autoPlay = false) => {
         playAllMode = false;
@@ -1359,14 +1459,44 @@ function renderEditorClips() {
     const meta = PART_META[clip.part] || PART_META[3];
     const thumb = document.createElement('div');
     thumb.className = 'ed-tl-clip' + (i === selectedClipIdx ? ' selected' : '') + (clip.type === 'greenscreen' ? ' gs-clip' : '');
+    thumb.draggable = true;
+    thumb.title = 'Drag left/right to change video sequence';
 
     thumb.innerHTML = `
       ${clip.type === 'greenscreen' ? '🟩' : `<video src="${clip.objectUrl}" muted preload="metadata"></video>`}
-      <span class="tl-part-pill ${meta.cls}">${meta.short}</span>
+      <span class="tl-part-pill ${meta.cls}">${meta.short} · ${i + 1}</span>
       <span class="tl-label">${clip.original_name}</span>
       ${clip.overlay ? '<span class="tl-overlay-badge">OVR</span>' : ''}
       <button class="tl-remove">✕</button>
     `;
+
+    // Drag-and-drop reordering directly on the Timeline
+    thumb.addEventListener('dragstart', (e) => {
+      draggedClipRef = { clipId: clip.id, fromPart: clip.part, fromIdx: editorState.parts[clip.part].indexOf(clip) };
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', clip.id);
+      thumb.style.opacity = '0.4';
+    });
+    thumb.addEventListener('dragend', () => {
+      thumb.style.opacity = '1';
+      draggedClipRef = null;
+    });
+    thumb.addEventListener('dragover', (e) => {
+      if (!draggedClipRef || draggedClipRef.clipId === clip.id) return;
+      e.preventDefault();
+      thumb.style.borderColor = 'var(--primary)';
+    });
+    thumb.addEventListener('dragleave', () => {
+      thumb.style.borderColor = i === selectedClipIdx ? 'var(--accent)' : 'transparent';
+    });
+    thumb.addEventListener('drop', (e) => {
+      e.preventDefault();
+      thumb.style.borderColor = 'transparent';
+      if (!draggedClipRef || draggedClipRef.clipId === clip.id) return;
+      const targetIdx = editorState.parts[clip.part].indexOf(clip);
+      moveClipInParts(draggedClipRef.clipId, clip.part, targetIdx);
+      draggedClipRef = null;
+    });
 
     // Click to select & preview
     thumb.addEventListener('click', (e) => {

@@ -1629,6 +1629,48 @@ body::before {
   box-shadow:0 0 10px rgba(255,95,109,0.2);
 }
 
+.ed-part-clip-item.dragging {
+  opacity:0.45;
+  border-style:dashed;
+}
+
+.ed-part-clip-item.drag-over-item {
+  border-color:var(--primary);
+  box-shadow:0 -3px 0 0 var(--primary);
+}
+
+.ed-part-clips.drag-target {
+  min-height:48px;
+  border-radius:9px;
+  outline:2px dashed var(--primary);
+  outline-offset:3px;
+}
+
+.ed-drag-handle {
+  cursor:grab;
+  color:var(--text-3);
+  font-size:15px;
+  padding:2px 3px;
+  user-select:none;
+  flex-shrink:0;
+}
+
+.ed-drag-handle:active {
+  cursor:grabbing;
+  color:#fff;
+}
+
+.ed-part-move-select {
+  padding:3px 5px;
+  font-size:10.5px;
+  font-weight:700;
+  border-radius:6px;
+  border:1px solid var(--border);
+  background:var(--bg-glass);
+  color:#fff;
+  cursor:pointer;
+}
+
 .ed-part-clip-top {
   display:flex;
   align-items:center;
