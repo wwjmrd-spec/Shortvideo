@@ -808,6 +808,7 @@ const editorState = {
   parts: { 1: [], 2: [], 3: [], 4: [] },
   clips: [], // Flattened in strict Part 1 -> Part 2 -> Part 3 -> Part 4 order
   vlogNumber: '1',
+  bgMusic: null, // { filename, original_name, volume }
   mergeJobId: null
 };
 
@@ -843,6 +844,8 @@ const vlogNumInc          = $('#vlogNumInc');
 const vlogNumPreviewLabel = $('#vlogNumPreviewLabel');
 const edLiveInThisVideoTag = $('#edLiveInThisVideoTag');
 const edLiveVlogTag        = $('#edLiveVlogTag');
+const edLiveClipTextTag    = $('#edLiveClipTextTag');
+const edProxyBadge         = $('#edProxyBadge');
 
 function updateVlogNumberDisplay() {
   const val = vlogNumberInput ? String(vlogNumberInput.value || '').trim() : '';
@@ -1063,10 +1066,24 @@ async function uploadEditorFiles(fileList, partNum = 3) {
       clip.crop = 'none';
       clip.rotate = 0;
       clip.volume = 100;
+      clip.speed = 1;
+      clip.filter = 'none';
+      clip.fade = 'none';
+      clip.flip_h = false;
+      clip.muted = false;
+      clip.overlay_text = '';
+      clip.overlay_text_pos = 'bottom';
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      clip.useProxy = ['mkv', 'avi', 'wmv', 'flv', 'ts', 'mts'].includes(ext);
 
       editorState.parts[partNum].push(clip);
       syncOrderedClips();
       renderEditorClips();
+
+      // Warm up faststart 480p preview proxy in background for non-MP4 or large clips
+      if (clip.useProxy || ext === 'mov' || file.size > 40 * 1024 * 1024) {
+        fetch(`${API}/editor/clip-proxy/${encodeURIComponent(clip.filename)}`, { method: 'HEAD' }).catch(() => {});
+      }
 
       row.classList.add('done');
       nameEl.textContent = `✅ ${file.name}`;
@@ -1102,6 +1119,7 @@ function updatePreviewOverlayBadges() {
   if (!clip) {
     edLiveInThisVideoTag.style.display = 'none';
     edLiveVlogTag.style.display = 'none';
+    if (edLiveClipTextTag) edLiveClipTextTag.style.display = 'none';
     return;
   }
   edLiveInThisVideoTag.style.display = clip.part === 1 ? 'block' : 'none';
@@ -1110,6 +1128,19 @@ function updatePreviewOverlayBadges() {
   const showVlog = isFirstPart3 && Boolean(editorState.vlogNumber);
   edLiveVlogTag.style.display = showVlog ? 'block' : 'none';
   if (showVlog) edLiveVlogTag.textContent = `VLOG #${editorState.vlogNumber}`;
+
+  if (edLiveClipTextTag) {
+    const txt = (clip.overlay_text || '').trim();
+    if (txt) {
+      edLiveClipTextTag.textContent = txt;
+      edLiveClipTextTag.classList.remove('top-center', 'mid-center', 'bottom-center');
+      const pos = clip.overlay_text_pos || 'bottom';
+      edLiveClipTextTag.classList.add(pos === 'top' ? 'top-center' : (pos === 'center' ? 'mid-center' : 'bottom-center'));
+      edLiveClipTextTag.style.display = 'block';
+    } else {
+      edLiveClipTextTag.style.display = 'none';
+    }
+  }
 }
 
 let draggedClipRef = null; // { clipId, fromPart, fromIdx }
@@ -1164,6 +1195,7 @@ function renderPartLists() {
     partClips.forEach((clip, localIdx) => {
       const item = document.createElement('div');
       item.className = 'ed-part-clip-item' + (clip.id === selectedClipId ? ' selected' : '');
+      item.dataset.clipId = clip.id;
       item.draggable = true;
 
       const trimmedDur = Math.max(0, (clip.trim_end || clip.duration) - (clip.trim_start || 0));
@@ -1266,7 +1298,7 @@ function renderPartLists() {
         playAllMode = false;
         selectedClipId = clip.id;
         selectedClipIdx = editorState.clips.indexOf(clip);
-        renderEditorClips();
+        highlightSelectedClip(selectedClipIdx);
         showClipPreview(clip, selectedClipIdx, autoPlay);
         if (openEditor) showClipEditor(clip, selectedClipIdx);
       };
@@ -1356,6 +1388,7 @@ function renderPartLists() {
               player.currentTime = seekTo;
             }
           }
+          if (selectedClipId === clip.id) updateVnBarUI(clip);
         };
 
         startRange.addEventListener('input', () => {
@@ -1500,14 +1533,14 @@ function renderEditorClips() {
       draggedClipRef = null;
     });
 
-    // Click to select & preview
+    // Click to select & preview (lightweight highlight without tearing down video thumbnails)
     thumb.addEventListener('click', (e) => {
       if (e.target.classList.contains('tl-remove')) return;
       playAllMode = false;
       selectedClipIdx = i;
       selectedClipId = clip.id;
-      renderEditorClips();
-      showClipPreview(clip, i);
+      highlightSelectedClip(i);
+      showClipPreview(clip, i, false);
       showClipEditor(clip, i);
     });
 
@@ -1538,60 +1571,219 @@ function renderEditorClips() {
   });
 }
 
-// ── Sequential Playback (Respects Trim Start & Trim End + Live Glass Overlays) ──
+// ── Zero-Buffer Dual-Preload Playback + Live VN Effects & Proxy Auto-Fallback ──
+const VN_CSS_FILTERS = {
+  none: 'none',
+  vivid: 'contrast(1.12) saturate(1.38) brightness(1.03)',
+  cinematic: 'contrast(1.18) saturate(0.86) brightness(0.95)',
+  warm: 'sepia(0.18) saturate(1.18) brightness(1.04)',
+  cool: 'hue-rotate(12deg) saturate(1.08) contrast(1.05)',
+  bright: 'brightness(1.12) contrast(1.05) saturate(1.1)',
+  bw: 'grayscale(1) contrast(1.15)'
+};
+
+function getClipPreviewUrl(clip) {
+  if (!clip) return '';
+  if (clip.useProxy || !clip.objectUrl) {
+    return `${API}/editor/clip-proxy/${encodeURIComponent(clip.filename)}`;
+  }
+  return clip.objectUrl;
+}
+
+function formatTimeTenths(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const mins = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, '0');
+  return `${mins}:${rem}`;
+}
+
+function highlightSelectedClip(idx) {
+  const clip = editorState.clips[idx];
+  const cid = clip ? clip.id : null;
+  document.querySelectorAll('.ed-tl-clip').forEach((el, i) => {
+    el.classList.toggle('selected', i === idx);
+    el.classList.toggle('playing', i === idx);
+  });
+  document.querySelectorAll('.ed-part-clip-item').forEach((el) => {
+    el.classList.toggle('selected', el.dataset.clipId === cid);
+  });
+}
+
+function applyClipLiveEffects(clip, player) {
+  if (!clip || !player) return;
+  try {
+    player.playbackRate = Number(clip.speed || 1);
+  } catch (e) {}
+  player.muted = Boolean(clip.muted);
+  const vol = clip.volume !== undefined ? Number(clip.volume) : 100;
+  player.volume = Math.min(1, Math.max(0, vol / 100));
+  player.style.filter = VN_CSS_FILTERS[clip.filter || 'none'] || 'none';
+  const transforms = [];
+  if (clip.flip_h) transforms.push('scaleX(-1)');
+  if (clip.rotate && Number(clip.rotate) !== 0) transforms.push(`rotate(${Number(clip.rotate)}deg)`);
+  player.style.transform = transforms.length ? transforms.join(' ') : 'none';
+}
+
+function findNextPlayableIdx(fromIdx) {
+  for (let i = fromIdx + 1; i < editorState.clips.length; i++) {
+    if (editorState.clips[i] && editorState.clips[i].type !== 'greenscreen') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function preloadNextClip(currentIdx) {
+  const preloader = document.getElementById('edPreviewPlayerB');
+  if (!preloader) return;
+  const nextIdx = findNextPlayableIdx(currentIdx);
+  if (nextIdx < 0) return;
+  const nextClip = editorState.clips[nextIdx];
+  const nextUrl = getClipPreviewUrl(nextClip);
+  if (preloader.dataset.loadedUrl !== nextUrl) {
+    preloader.dataset.loadedUrl = nextUrl;
+    preloader.muted = true;
+    preloader.src = nextUrl;
+    preloader.load();
+    preloader.onloadedmetadata = () => {
+      if (nextClip.trim_start > 0 && nextClip.trim_start < preloader.duration) {
+        try { preloader.currentTime = nextClip.trim_start; } catch (e) {}
+      }
+    };
+  }
+}
+
+let previewLoadToken = 0;
+
 function showClipPreview(clip, idx, autoPlay = false) {
   const player = document.getElementById('edPreviewPlayer');
   const empty = document.getElementById('edPreviewEmpty');
   const nowPlaying = document.getElementById('edNowPlaying');
+  const vnBar = document.getElementById('vnEditorBar');
 
   if (!clip || clip.type === 'greenscreen') {
     updatePreviewOverlayBadges();
+    if (vnBar) vnBar.style.display = 'none';
+    if (playAllMode) {
+      advanceToNextClip();
+    }
     return;
   }
 
+  const token = ++previewLoadToken;
   const meta = PART_META[clip.part] || PART_META[3];
-  player.src = clip.objectUrl;
+  const targetUrl = getClipPreviewUrl(clip);
+  const sameSource = player.dataset.loadedUrl === targetUrl && player.readyState >= 1;
+
   player.classList.add('active');
   empty.classList.add('hidden');
-  player.load();
+  if (vnBar) vnBar.style.display = 'block';
+  if (edProxyBadge) {
+    edProxyBadge.style.display = clip.useProxy ? 'inline-flex' : 'none';
+    edProxyBadge.title = clip.useProxy ? 'Playing fast 480p smooth proxy (final export is Full HD)' : '';
+  }
 
-  player.onloadedmetadata = () => {
-    if (clip.trim_start > 0 && clip.trim_start < player.duration) {
-      player.currentTime = clip.trim_start;
+  const startPlayback = () => {
+    if (token !== previewLoadToken) return;
+    // Detect HEVC / unsupported codec where audio plays but videoWidth is 0
+    if (player.videoWidth === 0 && !clip.useProxy) {
+      clip.useProxy = true;
+      toast('⚡ Converting clip to smooth preview proxy...', 'info');
+      showClipPreview(clip, idx, autoPlay);
+      return;
     }
-    if (autoPlay) player.play().catch(() => {});
+    applyClipLiveEffects(clip, player);
+    const desiredStart = Math.max(0, Number(clip.trim_start) || 0);
+    if (desiredStart > 0 && desiredStart < (player.duration || clip.duration)) {
+      if (Math.abs(player.currentTime - desiredStart) > 0.15) {
+        try { player.currentTime = desiredStart; } catch (e) {}
+      }
+    } else if (autoPlay) {
+      try { player.currentTime = desiredStart; } catch (e) {}
+    }
+    updateVnBarUI(clip);
+    if (autoPlay) {
+      player.play().catch(() => {});
+    }
+    preloadNextClip(idx);
   };
+
+  if (sameSource) {
+    startPlayback();
+  } else {
+    player.dataset.loadedUrl = targetUrl;
+    player.src = targetUrl;
+    player.load();
+    player.onloadedmetadata = startPlayback;
+    player.onerror = () => {
+      if (token !== previewLoadToken) return;
+      if (!clip.useProxy) {
+        clip.useProxy = true;
+        toast('⚡ Switching clip to smooth proxy for playback...', 'info');
+        showClipPreview(clip, idx, autoPlay);
+      } else if (playAllMode) {
+        toast(`Skipped unreadable clip: ${clip.original_name}`, 'error');
+        advanceToNextClip();
+      }
+    };
+  }
 
   nowPlaying.textContent = `[${meta.name}] ${idx + 1}/${editorState.clips.length} · ${clip.original_name}`;
   updatePreviewOverlayBadges();
-
-  document.querySelectorAll('.ed-tl-clip').forEach((el, i) => {
-    el.classList.toggle('playing', i === idx);
-  });
+  updateVnBarUI(clip);
+  highlightSelectedClip(idx);
 }
 
-// Play All — sequential playback through all 4 parts
+// Play All — gapless sequential playback through ALL 4 parts (1 → 2 → 3 → 4)
 const edPlayAllBtn = document.getElementById('edPlayAllBtn');
 if (edPlayAllBtn) {
   edPlayAllBtn.addEventListener('click', () => {
     syncOrderedClips();
-    if (editorState.clips.length === 0) { toast('Add videos to Parts 1–4 first', 'error'); return; }
+    const firstIdx = findNextPlayableIdx(-1);
+    if (firstIdx < 0) { toast('Add videos to Parts 1–4 first', 'error'); return; }
     playAllMode = true;
-    selectedClipIdx = 0;
-    selectedClipId = editorState.clips[0].id;
-    renderEditorClips();
-    showClipPreview(editorState.clips[0], 0, true);
+    selectedClipIdx = firstIdx;
+    selectedClipId = editorState.clips[firstIdx].id;
+    highlightSelectedClip(firstIdx);
+    showClipPreview(editorState.clips[firstIdx], firstIdx, true);
   });
 }
 
-// Advance to next clip at trim_end or ended
+// Play / Pause toggle button
+const edPlayPauseBtn = document.getElementById('edPlayPauseBtn');
+if (edPlayPauseBtn) {
+  edPlayPauseBtn.addEventListener('click', () => {
+    const player = document.getElementById('edPreviewPlayer');
+    const clip = editorState.clips[selectedClipIdx];
+    if (!player || !clip) { toast('Select a clip first', 'info'); return; }
+    if (player.paused) {
+      const endT = clip.trim_end || clip.duration || player.duration || 0;
+      const startT = clip.trim_start || 0;
+      if (endT > 0 && player.currentTime >= endT - 0.1) {
+        player.currentTime = startT;
+      }
+      player.play().catch(() => {});
+    } else {
+      playAllMode = false;
+      player.pause();
+    }
+  });
+}
+
+// Advance to next playable clip at trim_end or ended (without rebuilding DOM!)
 const edPreviewPlayer = document.getElementById('edPreviewPlayer');
+let _advancingClip = false;
+
 function advanceToNextClip() {
-  const next = selectedClipIdx + 1;
-  if (next < editorState.clips.length) {
+  if (_advancingClip) return;
+  _advancingClip = true;
+  setTimeout(() => { _advancingClip = false; }, 120);
+
+  const next = findNextPlayableIdx(selectedClipIdx);
+  if (next >= 0) {
     selectedClipIdx = next;
     selectedClipId = editorState.clips[next].id;
-    renderEditorClips();
+    highlightSelectedClip(next);
     showClipPreview(editorState.clips[next], next, true);
   } else {
     playAllMode = false;
@@ -1604,8 +1796,10 @@ function advanceToNextClip() {
 if (edPreviewPlayer) {
   edPreviewPlayer.addEventListener('timeupdate', () => {
     const clip = editorState.clips[selectedClipIdx];
-    if (!clip || !clip.trim_end || clip.trim_end >= clip.duration - 0.05) return;
-    if (edPreviewPlayer.currentTime >= clip.trim_end) {
+    if (!clip) return;
+    updateVnPlayheadOnly(clip, edPreviewPlayer.currentTime);
+    const endT = clip.trim_end || clip.duration;
+    if (endT && endT < (clip.duration - 0.05) && edPreviewPlayer.currentTime >= endT) {
       if (playAllMode) {
         advanceToNextClip();
       } else {
@@ -1617,6 +1811,478 @@ if (edPreviewPlayer) {
   edPreviewPlayer.addEventListener('ended', () => {
     if (!playAllMode) return;
     advanceToNextClip();
+  });
+
+  edPreviewPlayer.addEventListener('play', () => {
+    if (edPlayPauseBtn) edPlayPauseBtn.textContent = '⏸ Pause';
+  });
+  edPreviewPlayer.addEventListener('pause', () => {
+    if (edPlayPauseBtn) edPlayPauseBtn.textContent = '▶ Play';
+  });
+}
+
+// ═══════════════════════════════════════
+// VN-STYLE INTERACTIVE TRIM SCRUBBER & PRO TOOLS
+// ═══════════════════════════════════════
+function syncPartCardTrimDisplays(clip) {
+  if (!clip) return;
+  const card = document.querySelector(`.ed-part-clip-item[data-clip-id="${clip.id}"]`);
+  if (!card) return;
+  const durLabel = card.querySelector('[data-dur-label]');
+  const trimmedDur = Math.max(0, (clip.trim_end || clip.duration) - (clip.trim_start || 0));
+  if (durLabel) {
+    durLabel.textContent = (clip.trim_start > 0 || clip.trim_end < clip.duration)
+      ? `${formatTime(clip.trim_start)} → ${formatTime(clip.trim_end)} (${trimmedDur.toFixed(1)}s)`
+      : `${formatTime(clip.duration)} (${clip.duration}s)`;
+  }
+  const sText = card.querySelector('[data-trim="start-text"]');
+  const eText = card.querySelector('[data-trim="end-text"]');
+  const sRng = card.querySelector('[data-trim="start-range"]');
+  const eRng = card.querySelector('[data-trim="end-range"]');
+  if (sText) sText.value = formatTime(clip.trim_start);
+  if (eText) eText.value = formatTime(clip.trim_end);
+  if (sRng) sRng.value = clip.trim_start;
+  if (eRng) eRng.value = clip.trim_end;
+}
+
+function updateVnPlayheadOnly(clip, curTime) {
+  const dur = Math.max(0.1, Number(clip.duration) || 1);
+  const pct = Math.max(0, Math.min(100, (curTime / dur) * 100));
+  const ph = document.getElementById('vnPlayhead');
+  const curLbl = document.getElementById('vnCurLabel');
+  if (ph) ph.style.left = `${pct}%`;
+  if (curLbl) curLbl.textContent = formatTimeTenths(curTime);
+}
+
+function updateVnBarUI(clip) {
+  const vnBar = document.getElementById('vnEditorBar');
+  if (!vnBar) return;
+  if (!clip || clip.type === 'greenscreen') {
+    vnBar.style.display = 'none';
+    return;
+  }
+  vnBar.style.display = 'block';
+  const dur = Math.max(0.1, Number(clip.duration) || 1);
+  const start = Math.max(0, Math.min(Number(clip.trim_start) || 0, dur));
+  const end = Math.max(start + 0.1, Math.min(Number(clip.trim_end) || dur, dur));
+  const leftPct = (start / dur) * 100;
+  const rightPct = (end / dur) * 100;
+
+  const sLbl = document.getElementById('vnStartLabel');
+  const eLbl = document.getElementById('vnEndLabel');
+  const dLbl = document.getElementById('vnDurLabel');
+  if (sLbl) sLbl.textContent = formatTimeTenths(start);
+  if (eLbl) eLbl.textContent = formatTimeTenths(end);
+  if (dLbl) dLbl.textContent = `${((end - start) / (Number(clip.speed) || 1)).toFixed(1)}s`;
+
+  const dimL = document.getElementById('vnDimLeft');
+  const sel = document.getElementById('vnTrimSelected');
+  const dimR = document.getElementById('vnDimRight');
+  const hL = document.getElementById('vnHandleLeft');
+  const hR = document.getElementById('vnHandleRight');
+  if (dimL) dimL.style.width = `${leftPct}%`;
+  if (sel) { sel.style.left = `${leftPct}%`; sel.style.width = `${Math.max(0.5, rightPct - leftPct)}%`; }
+  if (dimR) dimR.style.width = `${Math.max(0, 100 - rightPct)}%`;
+  if (hL) hL.style.left = `${leftPct}%`;
+  if (hR) hR.style.left = `${rightPct}%`;
+
+  const player = document.getElementById('edPreviewPlayer');
+  updateVnPlayheadOnly(clip, player ? player.currentTime : start);
+
+  // Sync button badges & active chips
+  const spdVal = document.getElementById('vnSpeedVal');
+  if (spdVal) spdVal.textContent = `${clip.speed || 1}x`;
+  document.querySelectorAll('#vnSpeedChips .vn-chip').forEach(b => {
+    b.classList.toggle('active', parseFloat(b.dataset.speed) === Number(clip.speed || 1));
+  });
+  document.querySelectorAll('#vnFilterChips .vn-chip').forEach(b => {
+    b.classList.toggle('active', b.dataset.filter === (clip.filter || 'none'));
+  });
+  document.querySelectorAll('#vnFadeChips .vn-chip').forEach(b => {
+    b.classList.toggle('active', b.dataset.fade === (clip.fade || 'none'));
+  });
+
+  const muteBtn = document.getElementById('vnMuteBtn');
+  if (muteBtn) {
+    muteBtn.textContent = clip.muted ? '🔇 Muted' : '🔊 Audio';
+    muteBtn.classList.toggle('active', Boolean(clip.muted));
+  }
+  const flipBtn = document.getElementById('vnFlipBtn');
+  if (flipBtn) flipBtn.classList.toggle('active', Boolean(clip.flip_h));
+  const rotBtn = document.getElementById('vnRotateBtn');
+  if (rotBtn) {
+    const deg = Number(clip.rotate || 0);
+    rotBtn.textContent = deg ? `🔄 ${deg}°` : '🔄 Rotate';
+    rotBtn.classList.toggle('active', deg !== 0);
+  }
+  const txtInp = document.getElementById('vnClipTextInput');
+  const txtPos = document.getElementById('vnClipTextPos');
+  if (txtInp && document.activeElement !== txtInp) txtInp.value = clip.overlay_text || '';
+  if (txtPos) txtPos.value = clip.overlay_text_pos || 'bottom';
+}
+
+// Interactive VN Trim Track Dragging (Left Handle, Right Handle, Playhead)
+(function initVnTrimTrack() {
+  const track = document.getElementById('vnTrimTrack');
+  const handleL = document.getElementById('vnHandleLeft');
+  const handleR = document.getElementById('vnHandleRight');
+  if (!track || !handleL || !handleR) return;
+
+  let dragMode = null; // 'left' | 'right' | 'scrub'
+
+  const pctFromEvent = (e) => {
+    const rect = track.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+  };
+
+  const applyDrag = (e) => {
+    if (!dragMode) return;
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    const dur = Math.max(0.5, Number(clip.duration) || 1);
+    const t = Math.round(pctFromEvent(e) * dur * 10) / 10;
+
+    if (dragMode === 'left') {
+      const maxStart = Math.max(0, (clip.trim_end || dur) - 0.3);
+      clip.trim_start = Math.max(0, Math.min(t, maxStart));
+      if (player && player.readyState >= 1) player.currentTime = clip.trim_start;
+      updateVnBarUI(clip);
+      syncPartCardTrimDisplays(clip);
+    } else if (dragMode === 'right') {
+      const minEnd = Math.min(dur, (clip.trim_start || 0) + 0.3);
+      clip.trim_end = Math.max(minEnd, Math.min(t, dur));
+      if (player && player.readyState >= 1) player.currentTime = clip.trim_end;
+      updateVnBarUI(clip);
+      syncPartCardTrimDisplays(clip);
+    } else if (dragMode === 'scrub') {
+      if (player && player.readyState >= 1) {
+        player.currentTime = Math.max(0, Math.min(t, dur));
+      }
+      updateVnPlayheadOnly(clip, t);
+    }
+  };
+
+  handleL.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    dragMode = 'left';
+    handleL.setPointerCapture(e.pointerId);
+  });
+  handleR.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    dragMode = 'right';
+    handleR.setPointerCapture(e.pointerId);
+  });
+  track.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.vn-trim-handle')) return;
+    dragMode = 'scrub';
+    track.setPointerCapture(e.pointerId);
+    applyDrag(e);
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (dragMode) applyDrag(e);
+  });
+  window.addEventListener('pointerup', () => {
+    dragMode = null;
+  });
+})();
+
+// VN Sub-panel toggles
+document.querySelectorAll('[data-vn-panel]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.vnPanel;
+    const panelMap = {
+      speed: 'vnPanelSpeed',
+      filter: 'vnPanelFilter',
+      fade: 'vnPanelFade',
+      text: 'vnPanelText'
+    };
+    const targetId = panelMap[key];
+    const targetEl = document.getElementById(targetId);
+    if (!targetEl) return;
+    const willOpen = targetEl.style.display === 'none';
+    Object.values(panelMap).forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    });
+    document.querySelectorAll('[data-vn-panel]').forEach(b => b.classList.remove('active'));
+    if (willOpen) {
+      targetEl.style.display = 'flex';
+      btn.classList.add('active');
+    }
+  });
+});
+
+// VN Action Buttons
+const vnTrimLeftBtn = document.getElementById('vnTrimLeftBtn');
+if (vnTrimLeftBtn) {
+  vnTrimLeftBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip || !player) return;
+    const cur = Math.round(player.currentTime * 10) / 10;
+    if (cur >= (clip.trim_end || clip.duration) - 0.3) {
+      toast('Move playhead earlier before Trim End', 'error');
+      return;
+    }
+    clip.trim_start = Math.max(0, cur);
+    updateVnBarUI(clip);
+    syncPartCardTrimDisplays(clip);
+    toast(`⏮ Trimmed start to ${formatTimeTenths(clip.trim_start)}`, 'success');
+  });
+}
+
+const vnTrimRightBtn = document.getElementById('vnTrimRightBtn');
+if (vnTrimRightBtn) {
+  vnTrimRightBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip || !player) return;
+    const cur = Math.round(player.currentTime * 10) / 10;
+    if (cur <= (clip.trim_start || 0) + 0.3) {
+      toast('Move playhead later after Trim Start', 'error');
+      return;
+    }
+    clip.trim_end = Math.min(clip.duration, cur);
+    updateVnBarUI(clip);
+    syncPartCardTrimDisplays(clip);
+    toast(`⏭ Trimmed end to ${formatTimeTenths(clip.trim_end)}`, 'success');
+  });
+}
+
+const vnSplitBtn = document.getElementById('vnSplitBtn');
+if (vnSplitBtn) {
+  vnSplitBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip || !player || clip.type === 'greenscreen') return;
+    const cur = Math.round(player.currentTime * 10) / 10;
+    const start = Number(clip.trim_start) || 0;
+    const end = Number(clip.trim_end) || Number(clip.duration) || 0;
+    if (cur <= start + 0.3 || cur >= end - 0.3) {
+      toast('Scrub playhead inside the selected clip range to split', 'error');
+      return;
+    }
+    const pArr = editorState.parts[clip.part];
+    const localIdx = pArr.indexOf(clip);
+    if (localIdx < 0) return;
+
+    const secondHalf = {
+      ...clip,
+      id: clip.id + '_s' + Date.now().toString(36).slice(-4),
+      trim_start: cur,
+      trim_end: end,
+      cut_from: 0,
+      cut_to: 0
+    };
+    clip.trim_end = cur;
+    pArr.splice(localIdx + 1, 0, secondHalf);
+    syncOrderedClips();
+    selectedClipId = secondHalf.id;
+    selectedClipIdx = editorState.clips.indexOf(secondHalf);
+    renderEditorClips();
+    showClipPreview(secondHalf, selectedClipIdx, false);
+    toast(`✂️ Split clip at ${formatTimeTenths(cur)} into 2 clips!`, 'success');
+  });
+}
+
+const vnDuplicateBtn = document.getElementById('vnDuplicateBtn');
+if (vnDuplicateBtn) {
+  vnDuplicateBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    const pArr = editorState.parts[clip.part];
+    const localIdx = pArr.indexOf(clip);
+    if (localIdx < 0) return;
+    const copy = {
+      ...clip,
+      id: clip.id + '_d' + Date.now().toString(36).slice(-4)
+    };
+    pArr.splice(localIdx + 1, 0, copy);
+    syncOrderedClips();
+    selectedClipId = copy.id;
+    selectedClipIdx = editorState.clips.indexOf(copy);
+    renderEditorClips();
+    showClipPreview(copy, selectedClipIdx, false);
+    toast('📋 Clip duplicated', 'success');
+  });
+}
+
+document.querySelectorAll('#vnSpeedChips .vn-chip').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    clip.speed = parseFloat(btn.dataset.speed) || 1;
+    applyClipLiveEffects(clip, player);
+    updateVnBarUI(clip);
+    toast(`⚡ Speed set to ${clip.speed}x`, 'info');
+  });
+});
+
+document.querySelectorAll('#vnFilterChips .vn-chip').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    clip.filter = btn.dataset.filter || 'none';
+    applyClipLiveEffects(clip, player);
+    updateVnBarUI(clip);
+    toast(`✨ Filter: ${btn.textContent}`, 'info');
+  });
+});
+
+document.querySelectorAll('#vnFadeChips .vn-chip').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    clip.fade = btn.dataset.fade || 'none';
+    updateVnBarUI(clip);
+    toast(`🎞️ Transition: ${btn.textContent}`, 'info');
+  });
+});
+
+const vnMuteBtn = document.getElementById('vnMuteBtn');
+if (vnMuteBtn) {
+  vnMuteBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    clip.muted = !clip.muted;
+    applyClipLiveEffects(clip, player);
+    updateVnBarUI(clip);
+    toast(clip.muted ? '🔇 Clip audio muted' : '🔊 Clip audio unmuted', 'info');
+  });
+}
+
+const vnFlipBtn = document.getElementById('vnFlipBtn');
+if (vnFlipBtn) {
+  vnFlipBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    clip.flip_h = !clip.flip_h;
+    applyClipLiveEffects(clip, player);
+    updateVnBarUI(clip);
+    toast(clip.flip_h ? '🪞 Clip mirrored' : '🪞 Mirror off', 'info');
+  });
+}
+
+const vnRotateBtn = document.getElementById('vnRotateBtn');
+if (vnRotateBtn) {
+  vnRotateBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    const player = document.getElementById('edPreviewPlayer');
+    if (!clip) return;
+    clip.rotate = ((Number(clip.rotate) || 0) + 90) % 360;
+    applyClipLiveEffects(clip, player);
+    updateVnBarUI(clip);
+    toast(`🔄 Rotated ${clip.rotate}°`, 'info');
+  });
+}
+
+const vnClipTextInput = document.getElementById('vnClipTextInput');
+const vnClipTextPos   = document.getElementById('vnClipTextPos');
+const vnClearTextBtn  = document.getElementById('vnClearTextBtn');
+if (vnClipTextInput) {
+  vnClipTextInput.addEventListener('input', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    clip.overlay_text = vnClipTextInput.value;
+    updatePreviewOverlayBadges();
+  });
+}
+if (vnClipTextPos) {
+  vnClipTextPos.addEventListener('change', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    clip.overlay_text_pos = vnClipTextPos.value;
+    updatePreviewOverlayBadges();
+  });
+}
+if (vnClearTextBtn) {
+  vnClearTextBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    clip.overlay_text = '';
+    if (vnClipTextInput) vnClipTextInput.value = '';
+    updatePreviewOverlayBadges();
+  });
+}
+
+const vnDeleteBtn = document.getElementById('vnDeleteBtn');
+if (vnDeleteBtn) {
+  vnDeleteBtn.addEventListener('click', () => {
+    const clip = editorState.clips[selectedClipIdx];
+    if (!clip) return;
+    const pArr = editorState.parts[clip.part];
+    const lIdx = pArr.indexOf(clip);
+    if (lIdx >= 0) pArr.splice(lIdx, 1);
+    syncOrderedClips();
+    selectedClipId = editorState.clips[0] ? editorState.clips[0].id : null;
+    selectedClipIdx = selectedClipId ? 0 : -1;
+    renderEditorClips();
+    if (selectedClipIdx >= 0) {
+      showClipPreview(editorState.clips[selectedClipIdx], selectedClipIdx, false);
+    } else {
+      hideClipEditor();
+    }
+    toast('🗑️ Clip deleted', 'info');
+  });
+}
+
+// ── Background Music Track Upload & Volume ──
+const bgMusicBtn       = document.getElementById('bgMusicBtn');
+const bgMusicFileInput = document.getElementById('bgMusicFileInput');
+const bgMusicName      = document.getElementById('bgMusicName');
+const bgMusicRemoveBtn = document.getElementById('bgMusicRemoveBtn');
+const bgMusicVolWrap   = document.getElementById('bgMusicVolWrap');
+const bgMusicVolume    = document.getElementById('bgMusicVolume');
+const bgMusicVolVal    = document.getElementById('bgMusicVolVal');
+
+if (bgMusicBtn && bgMusicFileInput) {
+  bgMusicBtn.addEventListener('click', () => bgMusicFileInput.click());
+  bgMusicFileInput.addEventListener('change', async () => {
+    const file = bgMusicFileInput.files && bgMusicFileInput.files[0];
+    if (!file) return;
+    bgMusicFileInput.value = '';
+    const fd = new FormData();
+    fd.append('file', file);
+    if (bgMusicName) bgMusicName.textContent = `⬆️ Uploading ${file.name}...`;
+    try {
+      const res = await fetch(`${API}/editor/upload-music`, { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Music upload failed');
+      editorState.bgMusic = {
+        filename: data.filename,
+        original_name: data.original_name || file.name,
+        volume: bgMusicVolume ? parseInt(bgMusicVolume.value, 10) : 20
+      };
+      if (bgMusicName) bgMusicName.textContent = `🎵 ${editorState.bgMusic.original_name}`;
+      if (bgMusicRemoveBtn) bgMusicRemoveBtn.style.display = 'inline-flex';
+      if (bgMusicVolWrap) bgMusicVolWrap.style.display = 'flex';
+      toast(`🎵 Background music added: ${file.name}`, 'success');
+    } catch (err) {
+      if (bgMusicName) bgMusicName.textContent = 'None';
+      toast(err.message, 'error');
+    }
+  });
+}
+if (bgMusicVolume) {
+  bgMusicVolume.addEventListener('input', () => {
+    if (bgMusicVolVal) bgMusicVolVal.textContent = `${bgMusicVolume.value}%`;
+    if (editorState.bgMusic) editorState.bgMusic.volume = parseInt(bgMusicVolume.value, 10);
+  });
+}
+if (bgMusicRemoveBtn) {
+  bgMusicRemoveBtn.addEventListener('click', () => {
+    editorState.bgMusic = null;
+    if (bgMusicName) bgMusicName.textContent = 'None';
+    bgMusicRemoveBtn.style.display = 'none';
+    if (bgMusicVolWrap) bgMusicVolWrap.style.display = 'none';
+    toast('Background music removed', 'info');
   });
 }
 
@@ -1783,11 +2449,15 @@ document.getElementById('overlayFileInput').addEventListener('change', async (e)
 
 function hideClipEditor() {
   document.getElementById('edClipEditor').style.display = 'none';
+  const vnBar = document.getElementById('vnEditorBar');
+  if (vnBar && editorState.clips.length === 0) vnBar.style.display = 'none';
   const player = document.getElementById('edPreviewPlayer');
-  player.classList.remove('active');
-  document.getElementById('edPreviewEmpty').classList.remove('hidden');
-  selectedClipIdx = -1;
-  selectedClipId = null;
+  if (editorState.clips.length === 0) {
+    player.classList.remove('active');
+    document.getElementById('edPreviewEmpty').classList.remove('hidden');
+    selectedClipIdx = -1;
+    selectedClipId = null;
+  }
   updatePreviewOverlayBadges();
 }
 
@@ -1938,12 +2608,20 @@ mergeBtn.addEventListener('click', async () => {
         const clipData = {
           filename: c.filename,
           part: c.part || 3,
+          duration: c.duration || 0,
           trim_start: c.trim_start || 0,
           trim_end: c.trim_end || c.duration || 0,
           cut_from: c.cut_from || 0,
           cut_to: c.cut_to || 0,
           crop: c.crop || 'none',
-          rotate: c.rotate || 0,
+          rotate: Number(c.rotate) || 0,
+          flip_h: Boolean(c.flip_h),
+          filter: c.filter || 'none',
+          speed: Number(c.speed) || 1.0,
+          muted: Boolean(c.muted),
+          fade: c.fade || 'none',
+          overlay_text: c.overlay_text || '',
+          overlay_text_pos: c.overlay_text_pos || 'bottom',
           volume: c.volume !== undefined ? c.volume : 100
         };
         if (c.overlay) {
@@ -1957,6 +2635,8 @@ mergeBtn.addEventListener('click', async () => {
         return clipData;
       }),
       vlog_number: editorState.vlogNumber || '',
+      bg_music: editorState.bgMusic ? editorState.bgMusic.filename : '',
+      bg_music_volume: editorState.bgMusic ? editorState.bgMusic.volume : 20,
       noise_reduction: noiseReduction.checked,
       noise_strength: parseInt(noiseStrength.value),
       output_resolution: $('#outputResolution').value,

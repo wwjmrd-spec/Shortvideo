@@ -1181,6 +1181,62 @@ def editor_upload_chunk():
     return jsonify({"done": True, "clip": clip})
 
 
+EDITOR_PROXIES = EDITOR_UPLOADS / "proxies"
+EDITOR_PROXIES.mkdir(exist_ok=True)
+
+
+@app.route("/api/editor/clip-proxy/<filename>")
+@app.route(f"{URL_PREFIX}/api/editor/clip-proxy/<filename>")
+def editor_clip_proxy(filename):
+    """Serve a lightweight fast-start 480p H.264 proxy for smooth, zero-buffer browser preview."""
+    safe = Path(filename).name
+    src = EDITOR_UPLOADS / safe
+    if not src.exists():
+        return jsonify({"error": "Clip not found"}), 404
+
+    proxy_path = EDITOR_PROXIES / f"{src.stem}_proxy.mp4"
+    lock = _get_upload_lock(f"proxy_{src.stem}")
+    with lock:
+        if not proxy_path.exists():
+            tmp_proxy = EDITOR_PROXIES / f"{src.stem}_proxy.tmp.mp4"
+            cmd = [
+                "ffmpeg", "-y", "-i", str(src),
+                "-vf", "scale=-2:480:flags=fast_bilinear",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                "-pix_fmt", "yuv420p", "-r", "30",
+                "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
+                "-movflags", "+faststart",
+                str(tmp_proxy)
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if res.returncode == 0 and tmp_proxy.exists():
+                tmp_proxy.rename(proxy_path)
+            else:
+                tmp_proxy.unlink(missing_ok=True)
+                return send_file(str(src), mimetype="video/mp4", conditional=True)
+
+    return send_file(str(proxy_path), mimetype="video/mp4", conditional=True)
+
+
+@app.route("/api/editor/upload-music", methods=["POST"])
+@app.route(f"{URL_PREFIX}/api/editor/upload-music", methods=["POST"])
+def editor_upload_music():
+    """Upload a background music track (MP3, M4A, WAV, AAC, OGG) for the Video Editor."""
+    if "file" not in request.files:
+        return jsonify({"error": "No music file uploaded"}), 400
+    f = request.files["file"]
+    if not f or not f.filename:
+        return jsonify({"error": "No music file selected"}), 400
+    ext = Path(f.filename).suffix.lower() or ".mp3"
+    if ext not in (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"):
+        ext = ".mp3"
+    music_id = f"bgm_{uuid.uuid4().hex[:8]}"
+    safe_name = f"{music_id}{ext}"
+    filepath = EDITOR_UPLOADS / safe_name
+    f.save(str(filepath))
+    return jsonify({"filename": safe_name, "original_name": f.filename})
+
+
 @app.route("/api/editor/detect-silence", methods=["POST"])
 @app.route(f"{URL_PREFIX}/api/editor/detect-silence", methods=["POST"])
 def detect_silence():
@@ -1374,6 +1430,8 @@ def editor_merge():
     data = request.json
     clips = data.get("clips", [])
     vlog_number = str(data.get("vlog_number", "")).strip()
+    bg_music = str(data.get("bg_music", "") or "").strip()
+    bg_music_volume = max(0.0, min(1.0, float(data.get("bg_music_volume", 20)) / 100.0))
     noise_reduction = data.get("noise_reduction", False)
     noise_strength = int(data.get("noise_strength", 15))
     output_resolution = data.get("output_resolution", "1920:1080")
@@ -1456,7 +1514,7 @@ def editor_merge():
                     if crop in ratio_map:
                         vfilters.append(f"crop={ratio_map[crop]}")
 
-                # 4. Rotate
+                # 4. Rotate & Flip (VN tools)
                 rotate = int(clip.get("rotate", 0) or 0)
                 if rotate == 90:
                     vfilters.append("transpose=1")
@@ -1464,22 +1522,66 @@ def editor_merge():
                     vfilters.append("transpose=1,transpose=1")
                 elif rotate == 270:
                     vfilters.append("transpose=2")
+                if clip.get("flip_h"):
+                    vfilters.append("hflip")
+
+                # 4b. VN Color Filter Presets
+                vfilter_preset = str(clip.get("filter", "none") or "none").lower()
+                preset_map = {
+                    "vivid":     "eq=contrast=1.12:saturation=1.35:brightness=0.02",
+                    "cinematic": "eq=contrast=1.18:saturation=0.88:brightness=-0.03,colorbalance=bs=0.06:rm=0.04",
+                    "warm":      "colorbalance=rs=0.08:gs=0.02:bs=-0.08,eq=saturation=1.12",
+                    "cool":      "colorbalance=rs=-0.06:bs=0.10,eq=contrast=1.06",
+                    "bright":    "eq=brightness=0.08:contrast=1.06:saturation=1.10",
+                    "bw":        "hue=s=0,eq=contrast=1.15",
+                }
+                if vfilter_preset in preset_map:
+                    vfilters.append(preset_map[vfilter_preset])
 
                 # 5. Scale to output resolution
                 if output_resolution and output_resolution != "original":
                     vfilters.append(f"scale={output_resolution}:force_original_aspect_ratio=decrease:flags=lanczos")
                     vfilters.append(f"pad={output_resolution}:(ow-iw)/2:(oh-ih)/2:color=black")
+
+                # 5b. Speed Control (VN Speed: 0.5x to 2.0x)
+                speed = float(clip.get("speed", 1.0) or 1.0)
+                speed = max(0.5, min(2.0, speed))
+                if abs(speed - 1.0) > 0.01:
+                    vfilters.append(f"setpts={1.0/speed:.4f}*PTS")
+                    afilters.append(f"atempo={speed:.3f}")
+
                 vfilters.append("fps=30")
 
-                # 6. Volume
-                volume = float(clip.get("volume", 100)) / 100.0
-                if volume != 1.0:
-                    afilters.append(f"volume={volume}")
+                # 6. Volume / Mute
+                if clip.get("muted"):
+                    afilters.append("volume=0")
+                else:
+                    volume = float(clip.get("volume", 100)) / 100.0
+                    if volume != 1.0:
+                        afilters.append(f"volume={volume}")
 
                 # 7. Noise reduction (global) — afftdn: nr is reduction strength [0.01..97], nf is noise floor [-80..-20]
                 if noise_reduction:
                     nr_db = max(1, min(60, noise_strength))
                     afilters.append(f"afftdn=nr={nr_db}:nf=-25")
+
+                # 7b. Fade In / Fade Out transition
+                fade_mode = str(clip.get("fade", "none") or "none").lower()
+                if fade_mode in ("in", "both"):
+                    vfilters.append("fade=t=in:st=0:d=0.5")
+                    afilters.append("afade=t=in:st=0:d=0.5")
+                if fade_mode in ("out", "both"):
+                    est_dur = trim_dur if trim_dur > 0 else float(clip.get("duration", 0) or 0)
+                    if est_dur <= 0:
+                        try:
+                            est_dur = get_video_duration(str(src))
+                        except Exception:
+                            est_dur = 0
+                    eff_dur = est_dur / speed if est_dur > 0 else 0
+                    if eff_dur > 0.8:
+                        fade_st = max(0.0, eff_dur - 0.5)
+                        vfilters.append(f"fade=t=out:st={fade_st:.2f}:d=0.5")
+                        afilters.append(f"afade=t=out:st={fade_st:.2f}:d=0.5")
 
                 def _encode_segment(seg_out, ss_val, dur_val):
                     vf = ",".join(vfilters) if vfilters else "null"
@@ -1598,6 +1700,35 @@ def editor_merge():
                     else:
                         print(f"Glass tag overlay error on clip {i+1}: {tag_res.stderr[-300:]}")
 
+                # ── Per-Clip Custom VN Text Sticker Overlay ──
+                clip_text = str(clip.get("overlay_text", "") or "").strip()
+                if clip_text and out_path.exists():
+                    txt_pos = str(clip.get("overlay_text_pos", "bottom") or "bottom").lower()
+                    txt_png = DOWNLOADS_DIR / f"{job_id}_cliptxt_{i}.png"
+                    txt_out = DOWNLOADS_DIR / f"{job_id}_cliptxt_{i}.mp4"
+                    try:
+                        create_glass_tag_png(clip_text, txt_png, video_w=target_w, accent_dot=False)
+                        if txt_pos == "top":
+                            pos_expr = "(W-w)/2:60"
+                        elif txt_pos == "center":
+                            pos_expr = "(W-w)/2:(H-h)/2"
+                        else:
+                            pos_expr = "(W-w)/2:H-h-70"
+                        tcmd = [
+                            "ffmpeg", "-y", "-i", str(out_path), "-i", str(txt_png),
+                            "-filter_complex", f"[0:v][1:v]overlay={pos_expr}[out]",
+                            "-map", "[out]", "-map", "0:a?",
+                            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                            "-c:a", "copy", str(txt_out)
+                        ]
+                        tres = subprocess.run(tcmd, capture_output=True, text=True, timeout=600)
+                        if tres.returncode == 0 and txt_out.exists():
+                            out_path.unlink(missing_ok=True)
+                            txt_out.rename(out_path)
+                    finally:
+                        txt_png.unlink(missing_ok=True)
+                        txt_out.unlink(missing_ok=True)
+
                 processed_files.append(out_path)
 
             # Final merge: concat all processed clips
@@ -1714,11 +1845,17 @@ def editor_merge():
                 if create_text_clip(outro_text, outro_duration, outro_file, "🔚 COMING UP"):
                     processed_files.append(outro_file)
 
-            # Final merge
+            # Final merge (with +faststart so playback streams immediately with zero buffering!)
             final_output = DOWNLOADS_DIR / f"{job_id}_merged.mp4"
 
             if len(processed_files) == 1:
-                shutil.move(str(processed_files[0]), str(final_output))
+                cmd = ["ffmpeg", "-y", "-i", str(processed_files[0]),
+                       "-c", "copy", "-movflags", "+faststart", str(final_output)]
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                if result.returncode == 0 and final_output.exists():
+                    processed_files[0].unlink(missing_ok=True)
+                else:
+                    shutil.move(str(processed_files[0]), str(final_output))
             else:
                 concat_list = DOWNLOADS_DIR / f"{job_id}_final_concat.txt"
                 with open(concat_list, 'w') as f:
@@ -1727,7 +1864,7 @@ def editor_merge():
 
                 cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
                        "-i", str(concat_list),
-                       "-c", "copy", str(final_output)]
+                       "-c", "copy", "-movflags", "+faststart", str(final_output)]
                 result = subprocess.run(cmd, capture_output=True,
                                         text=True, timeout=600)
 
@@ -1737,6 +1874,33 @@ def editor_merge():
                 for pf in processed_files:
                     pf.unlink(missing_ok=True)
                 concat_list.unlink(missing_ok=True)
+
+            # Mix optional VN Background Music track under the final video
+            if bg_music:
+                music_path = EDITOR_UPLOADS / Path(bg_music).name
+                if music_path.exists() and final_output.exists():
+                    editor_jobs[job_id]["progress"] = 93
+                    bgm_out = DOWNLOADS_DIR / f"{job_id}_bgm_merged.mp4"
+                    bgm_cmd = [
+                        "ffmpeg", "-y",
+                        "-i", str(final_output),
+                        "-stream_loop", "-1", "-i", str(music_path),
+                        "-filter_complex",
+                        f"[1:a]volume={bg_music_volume:.2f}[bgm];"
+                        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
+                        "-map", "0:v:0", "-map", "[aout]",
+                        "-c:v", "copy",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                        "-movflags", "+faststart",
+                        str(bgm_out)
+                    ]
+                    bgm_res = subprocess.run(bgm_cmd, capture_output=True, text=True, timeout=600)
+                    if bgm_res.returncode == 0 and bgm_out.exists():
+                        final_output.unlink(missing_ok=True)
+                        bgm_out.rename(final_output)
+                    else:
+                        bgm_out.unlink(missing_ok=True)
+                        print(f"Background music mix error: {bgm_res.stderr[-300:]}")
 
             editor_jobs[job_id]["status"] = "done"
             editor_jobs[job_id]["progress"] = 100
@@ -1777,7 +1941,7 @@ def editor_preview(job_id):
     filepath = DOWNLOADS_DIR / job["output_file"]
     if not filepath.exists():
         return jsonify({"error": "File not found"}), 404
-    return send_file(str(filepath), mimetype='video/mp4')
+    return send_file(str(filepath), mimetype='video/mp4', conditional=True)
 
 
 # ──────────────────────────────────────

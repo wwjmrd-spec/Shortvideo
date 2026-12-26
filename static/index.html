@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="AI-powered YouTube Shorts Generator & Video Editor — Turn any YouTube video into viral shorts or merge and edit clips">
   <title>ShortsCut AI — Shorts Generator & Video Editor</title>
-  <link rel="stylesheet" href="styles.css?v=20261226c">
+  <link rel="stylesheet" href="styles.css?v=20261226e">
 </head>
 <body>
 
@@ -261,19 +261,104 @@
         </div>
         <div class="card">
 
-          <!-- Preview Player with Live Glass Overlay Preview -->
-          <div class="ed-preview-wrap">
+          <!-- Preview Player with Dual-Buffer Gapless Playback & Live Overlays -->
+          <div class="ed-preview-wrap" id="edPreviewWrap">
             <div class="ed-play-controls">
-              <button class="ed-play-all-btn" id="edPlayAllBtn" title="Play all 4 parts in sequence">▶ Play All (1→4)</button>
+              <button class="ed-play-all-btn" id="edPlayAllBtn" title="Play all 4 parts seamlessly in sequence">▶ Play All (1→4)</button>
+              <button class="ed-play-all-btn ed-pause-btn" id="edPlayPauseBtn" title="Play / Pause current clip">⏯ Play/Pause</button>
               <span class="ed-now-playing" id="edNowPlaying"></span>
+              <span class="ed-proxy-badge" id="edProxyBadge" style="display:none">⚡ Smooth Proxy</span>
             </div>
-            <video class="ed-preview-player" id="edPreviewPlayer" controls></video>
+            <video class="ed-preview-player" id="edPreviewPlayer" playsinline preload="auto" controls></video>
+            <video class="ed-preview-player ed-preload-video" id="edPreviewPlayerB" playsinline preload="auto"></video>
             <!-- Live preview overlays (mirror the exported video tags) -->
             <div class="ed-live-glass-tag bottom-left" id="edLiveInThisVideoTag" style="display:none">In this Video</div>
             <div class="ed-live-glass-tag top-left" id="edLiveVlogTag" style="display:none">VLOG #1</div>
+            <div class="ed-live-glass-tag bottom-center" id="edLiveClipTextTag" style="display:none"></div>
             <div class="ed-preview-empty" id="edPreviewEmpty">
               <span>🎬</span>
               <p>Select videos in Parts 1–4 above to preview &amp; trim</p>
+            </div>
+          </div>
+
+          <!-- VN-Style Interactive Visual Trim Scrubber + Pro Action Bar -->
+          <div class="vn-editor-bar" id="vnEditorBar" style="display:none">
+            <div class="vn-trim-header">
+              <span class="vn-trim-pill">✂️ Start: <strong id="vnStartLabel">0:00.0</strong></span>
+              <span class="vn-trim-pill playhead">⏱ <strong id="vnCurLabel">0:00.0</strong></span>
+              <span class="vn-trim-pill">✂️ End: <strong id="vnEndLabel">0:00.0</strong></span>
+              <span class="vn-trim-pill len">Selected: <strong id="vnDurLabel">0.0s</strong></span>
+            </div>
+            <div class="vn-trim-track" id="vnTrimTrack" title="Drag handles to trim left/right or drag playhead to scrub">
+              <div class="vn-trim-dim left" id="vnDimLeft"></div>
+              <div class="vn-trim-selected" id="vnTrimSelected"></div>
+              <div class="vn-trim-dim right" id="vnDimRight"></div>
+              <div class="vn-trim-handle left" id="vnHandleLeft" title="Drag to trim start"><span>‹</span></div>
+              <div class="vn-trim-handle right" id="vnHandleRight" title="Drag to trim end"><span>›</span></div>
+              <div class="vn-playhead" id="vnPlayhead" title="Drag playhead"></div>
+            </div>
+
+            <!-- VN-Style Pro Action Buttons -->
+            <div class="vn-tools-row">
+              <button type="button" class="vn-tool-btn" id="vnTrimLeftBtn" title="Trim everything before playhead">⏮ Trim Left</button>
+              <button type="button" class="vn-tool-btn accent" id="vnSplitBtn" title="Split clip into 2 clips at playhead">✂️ Split</button>
+              <button type="button" class="vn-tool-btn" id="vnTrimRightBtn" title="Trim everything after playhead">⏭ Trim Right</button>
+              <button type="button" class="vn-tool-btn" id="vnDuplicateBtn" title="Duplicate this clip">📋 Duplicate</button>
+              <button type="button" class="vn-tool-btn" data-vn-panel="speed" id="vnSpeedBtn">⚡ Speed <span id="vnSpeedVal">1x</span></button>
+              <button type="button" class="vn-tool-btn" data-vn-panel="filter" id="vnFilterBtn">✨ Filter</button>
+              <button type="button" class="vn-tool-btn" data-vn-panel="fade" id="vnFadeBtn">🎞️ Fade</button>
+              <button type="button" class="vn-tool-btn" id="vnMuteBtn">🔊 Audio</button>
+              <button type="button" class="vn-tool-btn" id="vnFlipBtn">🪞 Flip</button>
+              <button type="button" class="vn-tool-btn" id="vnRotateBtn">🔄 Rotate</button>
+              <button type="button" class="vn-tool-btn" data-vn-panel="text" id="vnTextBtn">📝 Text</button>
+              <button type="button" class="vn-tool-btn danger" id="vnDeleteBtn">🗑️ Delete</button>
+            </div>
+
+            <!-- VN Contextual Sub-Panels -->
+            <div class="vn-subpanel" id="vnPanelSpeed" style="display:none">
+              <span class="vn-sub-label">⚡ Clip Speed:</span>
+              <div class="vn-chip-group" id="vnSpeedChips">
+                <button type="button" class="vn-chip" data-speed="0.5">0.5x</button>
+                <button type="button" class="vn-chip" data-speed="0.75">0.75x</button>
+                <button type="button" class="vn-chip active" data-speed="1">1x</button>
+                <button type="button" class="vn-chip" data-speed="1.25">1.25x</button>
+                <button type="button" class="vn-chip" data-speed="1.5">1.5x</button>
+                <button type="button" class="vn-chip" data-speed="2">2x</button>
+              </div>
+            </div>
+
+            <div class="vn-subpanel" id="vnPanelFilter" style="display:none">
+              <span class="vn-sub-label">✨ Color Filter:</span>
+              <div class="vn-chip-group" id="vnFilterChips">
+                <button type="button" class="vn-chip active" data-filter="none">Original</button>
+                <button type="button" class="vn-chip" data-filter="vivid">Vivid</button>
+                <button type="button" class="vn-chip" data-filter="cinematic">Cinematic</button>
+                <button type="button" class="vn-chip" data-filter="warm">Warm Vlog</button>
+                <button type="button" class="vn-chip" data-filter="cool">Cool</button>
+                <button type="button" class="vn-chip" data-filter="bright">Bright</button>
+                <button type="button" class="vn-chip" data-filter="bw">B&amp;W</button>
+              </div>
+            </div>
+
+            <div class="vn-subpanel" id="vnPanelFade" style="display:none">
+              <span class="vn-sub-label">🎞️ Transition Fade:</span>
+              <div class="vn-chip-group" id="vnFadeChips">
+                <button type="button" class="vn-chip active" data-fade="none">Cut (None)</button>
+                <button type="button" class="vn-chip" data-fade="in">Fade In</button>
+                <button type="button" class="vn-chip" data-fade="out">Fade Out</button>
+                <button type="button" class="vn-chip" data-fade="both">Fade Both</button>
+              </div>
+            </div>
+
+            <div class="vn-subpanel" id="vnPanelText" style="display:none">
+              <span class="vn-sub-label">📝 On-Screen Text:</span>
+              <input type="text" id="vnClipTextInput" class="seg-input" placeholder="Type text to show on this clip..." style="flex:1;min-width:160px">
+              <select id="vnClipTextPos" class="seg-input" style="width:auto">
+                <option value="bottom">Bottom</option>
+                <option value="center">Center</option>
+                <option value="top">Top</option>
+              </select>
+              <button type="button" class="vn-chip" id="vnClearTextBtn">✕ Clear</button>
             </div>
           </div>
 
@@ -298,9 +383,9 @@
             <div class="ed-editor-body" id="edEditorBody"></div>
           </div>
 
-          <!-- Global Controls -->
+          <!-- Global Controls + Background Music -->
           <div class="editor-global">
-            <h3>🔧 Global Settings</h3>
+            <h3>🔧 Global Settings &amp; Background Music</h3>
             <div class="global-controls">
               <div class="global-control">
                 <label>🔇 Noise Reduction</label>
@@ -321,6 +406,21 @@
                   <option value="1080:1920">1080×1920 (Vertical)</option>
                   <option value="original">Keep Original</option>
                 </select>
+              </div>
+            </div>
+            <div class="global-controls vn-bgm-bar">
+              <div class="global-control" style="flex:2">
+                <label>🎵 Background Music (Optional)</label>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <button type="button" class="editor-action-btn" id="bgMusicBtn">🎵 Add Music (MP3/M4A/WAV)</button>
+                  <input type="file" id="bgMusicFileInput" accept="audio/*" hidden>
+                  <span id="bgMusicName" style="font-size:12px;color:var(--text-2)">None</span>
+                  <button type="button" class="ed-mini-btn danger" id="bgMusicRemoveBtn" style="display:none">✕</button>
+                </div>
+              </div>
+              <div class="global-control" id="bgMusicVolWrap" style="display:none">
+                <label>Music Volume: <span id="bgMusicVolVal">20%</span></label>
+                <input type="range" class="seg-slider" id="bgMusicVolume" min="0" max="100" value="20" step="2">
               </div>
             </div>
           </div>
@@ -446,7 +546,7 @@
 
   <div class="toast-box" id="toastBox"></div>
 
-  <script src="app.js?v=20261226d"></script>
+  <script src="app.js?v=20261226e"></script>
 
   <script>
   // ── API Server Config Logic ──
