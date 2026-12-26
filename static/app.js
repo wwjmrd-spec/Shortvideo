@@ -878,7 +878,12 @@ if (vlogNumInc && vlogNumberInput) {
   const btn = dz ? dz.querySelector('.ed-part-browse') : null;
 
   if (dz && inp) {
-    dz.addEventListener('click', () => inp.click());
+    // Prevent input click from bubbling back up to dropzone
+    inp.addEventListener('click', (e) => e.stopPropagation());
+    dz.addEventListener('click', (e) => {
+      if (e.target === inp) return;
+      inp.click();
+    });
     if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); inp.click(); });
 
     dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
@@ -890,8 +895,11 @@ if (vlogNumInc && vlogNumberInput) {
     });
 
     inp.addEventListener('change', () => {
-      if (inp.files.length) uploadEditorFiles(inp.files, partNum);
-      inp.value = '';
+      if (inp.files && inp.files.length) {
+        const picked = Array.from(inp.files);
+        inp.value = '';
+        uploadEditorFiles(picked, partNum);
+      }
     });
   }
 });
@@ -899,44 +907,176 @@ if (vlogNumInc && vlogNumberInput) {
 // Legacy file input defaults to Part 3 (Main Videos)
 if (edFileInput) {
   edFileInput.addEventListener('change', () => {
-    if (edFileInput.files.length) uploadEditorFiles(edFileInput.files, 3);
-    edFileInput.value = '';
+    if (edFileInput.files && edFileInput.files.length) {
+      const picked = Array.from(edFileInput.files);
+      edFileInput.value = '';
+      uploadEditorFiles(picked, 3);
+    }
   });
 }
 
-// ── Upload Files into Specific Part (1, 2, 3, or 4) ──
+function formatMB(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// Send a single chunk with live XHR upload progress + safe JSON parsing
+function sendUploadChunk(formData, onChunkProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API}/editor/upload-chunk`, true);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onChunkProgress) {
+        onChunkProgress(e.loaded, e.total);
+      }
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && data) {
+        resolve(data);
+      } else {
+        const msg = (data && data.error) ? data.error : `Upload failed (HTTP ${xhr.status})`;
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.ontimeout = () => reject(new Error('Upload chunk timed out'));
+    xhr.timeout = 95000;
+    xhr.send(formData);
+  });
+}
+
+// Upload ONE video file in 20MB chunks (bypasses Cloudflare's 100MB limit for any file size)
+async function uploadSingleVideoChunked(file, onProgress) {
+  const CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB chunks
+  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const uploadId = 'v' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+  let finalResp = null;
+  for (let idx = 0; idx < totalChunks; idx++) {
+    const start = idx * CHUNK_SIZE;
+    const end = Math.min(file.size, start + CHUNK_SIZE);
+    const blob = file.slice(start, end);
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const fd = new FormData();
+        fd.append('chunk', blob, file.name);
+        fd.append('upload_id', uploadId);
+        fd.append('filename', file.name);
+        fd.append('chunk_index', String(idx));
+        fd.append('total_chunks', String(totalChunks));
+
+        const resp = await sendUploadChunk(fd, (loaded) => {
+          const uploadedBytes = Math.min(file.size, start + loaded);
+          const pct = Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100));
+          onProgress(pct, uploadedBytes, file.size, idx === totalChunks - 1 && loaded >= blob.size);
+        });
+        finalResp = resp;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise(r => setTimeout(r, 1500));
+      }
+    }
+    if (lastErr) throw lastErr;
+  }
+
+  if (!finalResp || !finalResp.done || !finalResp.clip) {
+    throw new Error('Server did not return clip metadata');
+  }
+  return finalResp.clip;
+}
+
+// ── Upload Files into Specific Part (1, 2, 3, or 4) — Separate Live Progress Bar Per Video ──
 async function uploadEditorFiles(fileList, partNum = 3) {
   const files = Array.from(fileList);
-  const formData = new FormData();
-  for (const f of files) formData.append('files', f);
+  if (!files.length) return;
 
-  toast(`Uploading to ${PART_META[partNum].name}...`, 'info');
+  const queueEl = $(`#part${partNum}Uploads`);
+  let successCount = 0;
 
-  try {
-    const res = await fetch(`${API}/editor/upload`, { method: 'POST', body: formData });
-    if (!res.ok) { const err = await res.json(); throw new Error(err.error || 'Upload failed'); }
-    const data = await res.json();
+  // Create an individual progress bar card for EVERY selected video immediately
+  const tasks = files.map((file) => {
+    const row = document.createElement('div');
+    row.className = 'ed-upload-item';
+    row.innerHTML = `
+      <div class="ed-upload-top">
+        <span class="ed-upload-name" title="${file.name}">⏳ ${file.name} (${formatMB(file.size)})</span>
+        <span class="ed-upload-status">Queued · 0%</span>
+      </div>
+      <div class="ed-upload-bar"><div class="ed-upload-bar-fill"></div></div>
+    `;
+    if (queueEl) queueEl.appendChild(row);
+    return {
+      file,
+      row,
+      nameEl: row.querySelector('.ed-upload-name'),
+      statusEl: row.querySelector('.ed-upload-status'),
+      fillEl: row.querySelector('.ed-upload-bar-fill')
+    };
+  });
 
-    let fileIdx = 0;
-    for (const clip of data.clips) {
-      clip.objectUrl = fileIdx < files.length ? URL.createObjectURL(files[fileIdx]) : '';
-      clip.part = partNum;
-      clip.trim_start = 0;
-      clip.trim_end = clip.duration;
-      clip.cut_from = 0;
-      clip.cut_to = 0;
-      clip.crop = 'none';
-      clip.rotate = 0;
-      clip.volume = 100;
-      editorState.parts[partNum].push(clip);
-      fileIdx++;
+  // Upload up to 2 videos concurrently so every video shows live progress smoothly
+  const CONCURRENCY = 2;
+  let nextIdx = 0;
+
+  async function worker() {
+    while (nextIdx < tasks.length) {
+      const task = tasks[nextIdx++];
+      const { file, row, nameEl, statusEl, fillEl } = task;
+      nameEl.textContent = `⬆️ ${file.name} (${formatMB(file.size)})`;
+      statusEl.textContent = '0%';
+
+      try {
+        const clip = await uploadSingleVideoChunked(file, (pct, uploadedBytes, totalBytes, processing) => {
+          fillEl.style.width = `${pct}%`;
+          if (processing) {
+            statusEl.textContent = `⚙️ Processing... 99%`;
+          } else {
+            statusEl.textContent = `${pct}% · ${formatMB(uploadedBytes)} / ${formatMB(totalBytes)}`;
+          }
+        });
+
+        clip.objectUrl = URL.createObjectURL(file);
+        clip.part = partNum;
+        clip.trim_start = 0;
+        clip.trim_end = clip.duration;
+        clip.cut_from = 0;
+        clip.cut_to = 0;
+        clip.crop = 'none';
+        clip.rotate = 0;
+        clip.volume = 100;
+
+        editorState.parts[partNum].push(clip);
+        syncOrderedClips();
+        renderEditorClips();
+
+        row.classList.add('done');
+        nameEl.textContent = `✅ ${file.name}`;
+        statusEl.textContent = '100% · Imported';
+        fillEl.style.width = '100%';
+        successCount++;
+
+        setTimeout(() => {
+          row.remove();
+        }, 2500);
+      } catch (err) {
+        row.classList.add('error');
+        nameEl.textContent = `❌ ${file.name}`;
+        statusEl.textContent = err.message || 'Upload failed';
+        fillEl.style.width = '100%';
+        toast(`Failed importing ${file.name}: ${err.message}`, 'error');
+      }
     }
+  }
 
-    syncOrderedClips();
-    renderEditorClips();
-    toast(`${data.clips.length} clip(s) added to ${PART_META[partNum].name}!`, 'success');
-  } catch (err) {
-    toast(err.message, 'error');
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker()));
+
+  if (successCount > 0) {
+    toast(`✅ Imported ${successCount}/${files.length} video(s) into ${PART_META[partNum].name}`, 'success');
   }
 }
 

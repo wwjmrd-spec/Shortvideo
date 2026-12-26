@@ -1057,36 +1057,91 @@ def editor_upload():
         f.save(str(filepath))
 
         # Get video info with ffprobe
-        duration = 0
-        width = 0
-        height = 0
-        try:
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_format", "-show_streams", str(filepath)],
-                capture_output=True, text=True, timeout=30
-            )
-            info = json.loads(probe.stdout)
-            duration = float(info.get("format", {}).get("duration", 0))
-            for s in info.get("streams", []):
-                if s.get("codec_type") == "video":
-                    width = int(s.get("width", 0))
-                    height = int(s.get("height", 0))
-                    break
-        except Exception:
-            pass
-
-        clips.append({
-            "id": clip_id,
-            "filename": safe_name,
-            "original_name": f.filename,
-            "duration": round(duration, 2),
-            "width": width,
-            "height": height,
-            "path": str(filepath)
-        })
+        clips.append(_probe_editor_clip(filepath, clip_id, safe_name, f.filename))
 
     return jsonify({"clips": clips})
+
+
+def _probe_editor_clip(filepath, clip_id, safe_name, original_name):
+    """Run ffprobe on an uploaded editor clip and return its metadata dict."""
+    duration = 0.0
+    width = 0
+    height = 0
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(filepath)],
+            capture_output=True, text=True, timeout=60
+        )
+        info = json.loads(probe.stdout)
+        duration = float(info.get("format", {}).get("duration", 0))
+        for s in info.get("streams", []):
+            if s.get("codec_type") == "video":
+                width = int(s.get("width", 0))
+                height = int(s.get("height", 0))
+                break
+    except Exception:
+        pass
+
+    return {
+        "id": clip_id,
+        "filename": safe_name,
+        "original_name": original_name,
+        "duration": round(duration, 2),
+        "width": width,
+        "height": height,
+        "path": str(filepath)
+    }
+
+
+@app.route("/api/editor/upload-chunk", methods=["POST"])
+@app.route(f"{URL_PREFIX}/api/editor/upload-chunk", methods=["POST"])
+def editor_upload_chunk():
+    """Chunked single-file upload endpoint (bypasses Cloudflare's 100MB single-request limit)."""
+    if "chunk" not in request.files:
+        return jsonify({"error": "No chunk uploaded"}), 400
+
+    chunk_file = request.files["chunk"]
+    upload_id = re.sub(r'[^a-zA-Z0-9_-]', '', request.form.get("upload_id", ""))[:24]
+    original_name = request.form.get("filename", "video.mp4")
+    chunk_index = int(request.form.get("chunk_index", 0))
+    total_chunks = int(request.form.get("total_chunks", 1))
+
+    if not upload_id:
+        upload_id = str(uuid.uuid4())[:8]
+
+    ext = Path(original_name).suffix or ".mp4"
+    if len(ext) > 10 or not re.match(r'^\.[a-zA-Z0-9]+$', ext):
+        ext = ".mp4"
+
+    # Save each chunk separately so retries overwrite cleanly without corrupting the file
+    chunk_path = EDITOR_UPLOADS / f"{upload_id}.chunk.{chunk_index}"
+    chunk_file.save(str(chunk_path))
+
+    if chunk_index < total_chunks - 1:
+        return jsonify({
+            "done": False,
+            "upload_id": upload_id,
+            "chunk_index": chunk_index
+        })
+
+    # Final chunk received: assemble all chunks into final file
+    safe_name = f"{upload_id}{ext}"
+    final_path = EDITOR_UPLOADS / safe_name
+    try:
+        with open(final_path, "wb") as out_f:
+            for idx in range(total_chunks):
+                cp = EDITOR_UPLOADS / f"{upload_id}.chunk.{idx}"
+                if not cp.exists():
+                    return jsonify({"error": f"Missing chunk {idx + 1} of {total_chunks}"}), 400
+                with open(cp, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                cp.unlink(missing_ok=True)
+    except Exception as e:
+        return jsonify({"error": f"Failed assembling upload: {e}"}), 500
+
+    clip = _probe_editor_clip(final_path, upload_id, safe_name, original_name)
+    return jsonify({"done": True, "clip": clip})
 
 
 @app.route("/api/editor/detect-silence", methods=["POST"])

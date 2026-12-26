@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="AI-powered YouTube Shorts Generator & Video Editor — Turn any YouTube video into viral shorts or merge and edit clips">
   <title>ShortsCut AI — Shorts Generator & Video Editor</title>
-  <link rel="stylesheet" href="styles.css?v=20261226">
+  <link rel="stylesheet" href="styles.css?v=20261226b">
 </head>
 <body>
 
@@ -171,6 +171,7 @@
               <button type="button" class="upload-btn ed-part-browse" data-part="1">＋ Select Part 1 Videos</button>
               <input type="file" id="part1FileInput" data-part="1" multiple accept="video/*" hidden>
             </div>
+            <div class="ed-upload-queue" id="part1Uploads"></div>
             <div class="ed-part-clips" id="part1ClipsList"></div>
           </div>
 
@@ -201,6 +202,7 @@
               <button type="button" class="upload-btn ed-part-browse" data-part="2">＋ Select Intro Video</button>
               <input type="file" id="part2FileInput" data-part="2" multiple accept="video/*" hidden>
             </div>
+            <div class="ed-upload-queue" id="part2Uploads"></div>
             <div class="ed-part-clips" id="part2ClipsList"></div>
           </div>
 
@@ -220,6 +222,7 @@
               <button type="button" class="upload-btn ed-part-browse" data-part="3">＋ Select Main Videos</button>
               <input type="file" id="part3FileInput" data-part="3" multiple accept="video/*" hidden>
             </div>
+            <div class="ed-upload-queue" id="part3Uploads"></div>
             <div class="ed-part-clips" id="part3ClipsList"></div>
           </div>
 
@@ -239,6 +242,7 @@
               <button type="button" class="upload-btn ed-part-browse" data-part="4">＋ Select End Screen</button>
               <input type="file" id="part4FileInput" data-part="4" multiple accept="video/*" hidden>
             </div>
+            <div class="ed-upload-queue" id="part4Uploads"></div>
             <div class="ed-part-clips" id="part4ClipsList"></div>
           </div>
 
@@ -442,7 +446,7 @@
 
   <div class="toast-box" id="toastBox"></div>
 
-  <script src="app.js?v=20261226"></script>
+  <script src="app.js?v=20261226b"></script>
 
   <script>
   // ── API Server Config Logic ──
